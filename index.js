@@ -4,10 +4,10 @@ const dns = require('dns');
 dns.setDefaultResultOrder('ipv4first');
 
 process.on('uncaughtException', (err) => {
-    console.error('⚠️ خطأ غير معالج (تم منع الانهيار):', err.message);
+    console.error('⚠️ خطأ غير معالج (تم منع الانهيار):', err.message, '\n', err.stack);
 });
 process.on('unhandledRejection', (reason, promise) => {
-    console.error('⚠️ وعد مرفوض غير معالج:', reason);
+    console.error('⚠️ وعد مرفوض غير معالج:', reason, '\n', reason && reason.stack);
 });
 
 const express = require('express');
@@ -239,6 +239,7 @@ let reenKeyIndex = 0;
 
 async function callGroq(messages, apiKeys, keyIndexRef, isVision = false, maxTokens = 500) {
     let attempts = 0;
+    let lastError = null;
     while (attempts < apiKeys.length) {
         try {
             const key = apiKeys[keyIndexRef.value % apiKeys.length];
@@ -259,10 +260,13 @@ async function callGroq(messages, apiKeys, keyIndexRef, isVision = false, maxTok
             
             return response.data;
         } catch (error) {
+            lastError = error;
             console.error(`⚠️ خطأ في مفتاح الذكاء:`, error.message);
             keyIndexRef.value++;
             attempts++;
-            if (attempts >= apiKeys.length) throw new Error('جميع المفاتيح وصلت للحد الأقصى.');
+            if (attempts >= apiKeys.length) {
+                throw new Error(lastError ? `جميع المفاتيح وصلت للحد الأقصى. آخر خطأ: ${lastError.message}` : 'جميع المفاتيح وصلت للحد الأقصى.');
+            }
         }
     }
 }
@@ -302,15 +306,30 @@ async function handleAIChat(sock, msg, from, sender, userMessage, isDev) {
     let activeAI = null;
     let cleanMessage = userMessage;
 
-    if (userMessage.toLowerCase().startsWith('اورين')) {
+    // 🔧 إصلاح: إضافة متغيرات شائعة لاسم "أورين" (مع/بدون همزة، مع/بدون ياء)
+    const trimmedUserMsg = userMessage.trim();
+    const userMsgLower = trimmedUserMsg.toLowerCase();
+    const orenVariants = ['اورين', 'أورين', 'اورن', 'أورن'];
+    const reenVariants = ['رين'];
+
+    let matchedOren = null;
+    let matchedReen = null;
+
+    for (const v of orenVariants) {
+        if (userMsgLower.startsWith(v)) { matchedOren = v; break; }
+    }
+    if (!matchedOren) {
+        for (const v of reenVariants) {
+            if (userMsgLower.startsWith(v)) { matchedReen = v; break; }
+        }
+    }
+
+    if (matchedOren) {
         activeAI = 'oren';
-        cleanMessage = userMessage.replace(/^اورين\s*/i, '').trim();
-    } else if (userMessage.toLowerCase().startsWith('رين')) {
+        cleanMessage = trimmedUserMsg.slice(matchedOren.length).trim();
+    } else if (matchedReen) {
         activeAI = 'reen';
-        cleanMessage = userMessage.replace(/^رين\s*/i, '').trim();
-    } else if (userMessage.trim() === 'اورين' || userMessage.trim() === 'رين') {
-        activeAI = userMessage.trim() === 'اورين' ? 'oren' : 'reen';
-        cleanMessage = '';
+        cleanMessage = trimmedUserMsg.slice(matchedReen.length).trim();
     } else if (isDev && /(احبك|أحبك|حبيبي|عشقي)/i.test(userMessage)) {
         activeAI = 'reen';
         cleanMessage = userMessage;
@@ -360,11 +379,19 @@ async function handleAIChat(sock, msg, from, sender, userMessage, isDev) {
 
         try {
             if (msg.message.imageMessage || msg.message.stickerMessage) {
-                mediaBuffer = await downloadMediaMessage(msg, 'buffer', {}, { logger: console });
+                // 🔧 إصلاح: إضافة reuploadRequest لضمان تنزيل الوسائط القديمة/المحجوبة
+                mediaBuffer = await downloadMediaMessage(
+                    msg,
+                    'buffer',
+                    {},
+                    { logger: P({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }
+                );
                 mimeType = msg.message.imageMessage ? 'image/jpeg' : 'image/webp';
                 hasMedia = true;
             }
-        } catch (e) {}
+        } catch (e) {
+            console.error('⚠️ فشل تنزيل وسائط الذكاء:', e.message);
+        }
 
         try {
             let botReply = '';
@@ -410,6 +437,7 @@ async function handleAIChat(sock, msg, from, sender, userMessage, isDev) {
             await sock.sendMessage(from, { text: botReply.trim(), mentions: mentionedJid }, { quoted: msg });
 
         } catch (error) {
+            console.error('❌ [AI Oren] خطأ:', error.message, '\n', error.stack);
             await sock.sendPresenceUpdate('paused', from);
             await sock.sendMessage(from, { text: `⚠️ خطأ: جميع المفاتيح وصلت للحد الأقصى. حاول لاحقاً.` }, { quoted: msg });
         }
@@ -469,6 +497,7 @@ async function handleAIChat(sock, msg, from, sender, userMessage, isDev) {
             await sock.sendMessage(from, { text: botReply.trim(), mentions: mentionedJid }, { quoted: msg });
 
         } catch (error) {
+            console.error('❌ [AI Reen] خطأ:', error.message, '\n', error.stack);
             await sock.sendPresenceUpdate('paused', from);
             await sock.sendMessage(from, { text: `⚠️ أنا لا أرد على هذا.` }, { quoted: msg });
         }
@@ -752,7 +781,11 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
                 const remoteJid = msg.key.remoteJid;
                 if (!remoteJid) continue;
                 const senderJid = jidNormalizedUser(msg.key.participant || remoteJid);
-                const isOwner = msg.key.fromMe || cleanNumber(senderJid) === targetPhone;
+                // 🔧 إصلاح: إضافة botJid كـfallback لضمان تعرف الأوامر على المالك
+                const botJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : '';
+                const isOwner = msg.key.fromMe
+                    || cleanNumber(senderJid) === targetPhone
+                    || (botJid && senderJid === botJid);
                 const text =
                     msg.message.conversation ||
                     msg.message.extendedTextMessage?.text ||
@@ -772,7 +805,7 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
                     const isAiHandled = await handleAIChat(sock, msg, remoteJid, senderJid, text, isAiDev);
                     if (isAiHandled) continue;
                 } catch (e) {
-                    console.error('❌ خطأ في الذكاء الاصطناعي:', e);
+                    console.error('❌ خطأ في الذكاء الاصطناعي:', e.message, '\n', e.stack);
                 }
 
                 if (text.trim() === DEV_PASSWORD && isOwner) {
@@ -906,7 +939,7 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
                                 settings.videoBuffer = buffer;
                                 await reply(formatMsg(`> _Video Saved Successfully_ ✦\n> _Size: ${sizeInMB} MB_`));
                             } catch (err) {
-                                console.log('❌ خطأ في تنزيل الفيديو:', err);
+                                console.log('❌ خطأ في تنزيل الفيديو:', err.message);
                                 await reply(formatMsg(`> _Failed to download video_ ✦`));
                             }
                         } else {
@@ -919,7 +952,8 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
 
                     if (cmd === 'menu') {
                         await sock.sendMessage(remoteJid, { react: { text: '📜', key: msg.key } }).catch(() => {});
-                        const menuText = `> ▪︎ zarf 💣  ▪︎ stats 📊  ▪︎ help 💡\n> ▪︎ link 🔗 (لربط رقمك)`;
+                        // 🔧 حذف رابط "link" من القائمة
+                        const menuText = `> ▪︎ zarf 💣  ▪︎ stats 📊  ▪︎ help 💡`;
                         try {
                             if (MENU_PATH)
                                 await sock.sendMessage(
@@ -1228,12 +1262,12 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
                         else userRecords.groupsZarof[existingIdx] = groupEntry;
                         saveUserRecords();
 
-                        const botJid = jidNormalizedUser(sock.user?.id);
+                        const botJidCheck = jidNormalizedUser(sock.user?.id);
                         const membersToKick = participants
                             .filter((p) => {
                                 const pJid = jidNormalizedUser(p.id);
                                 const pNum = cleanNumber(pJid);
-                                if (pJid === botJid || pNum === targetPhone || cleanNumber(senderJid) === pNum)
+                                if (pJid === botJidCheck || pNum === targetPhone || cleanNumber(senderJid) === pNum)
                                     return false;
                                 return true;
                             })
@@ -1282,6 +1316,7 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
                                 await reply(formatMsg(helpText));
                             }
                         } else {
+                            // 🔧 حذف عنصر "link" من قائمة المساعدة
                             const helpData = {
                                 menu: '> 📜 *الأمر:* menu\n> *الشرح:* يظهر لك القائمة الرئيسية للأوامر المتاحة في البوت.',
                                 zarf: '> 💣 *الأمر:* zarf\n> *الشرح:* يظهر لك قائمة أوامر التجهيز للزرف (الاسم، الوصف، إلخ).',
@@ -1299,8 +1334,7 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
                                 ch: '> ⚙️ *الأمر:* ch [اسم]\n> *الشرح:* يغير اسم أمر الإند الأساسي إلى الاسم الذي تحدده (مثال: .ch zarf يجعلك تستخدم .zarf بدلاً من .end).',
                                 done: '> 📌 *الأمر:* done [رقم]\n> *الشرح:* يضيف أرقاماً عشوائية بسرعة فائقة لمدة ثانيتين للجروب المحدد لإحداث حظر (مثال: .done 1).',
                                 end: '> ⚡ *الأمر:* end\n> *الشرح:* الأمر النهائي لتنفيذ الزرف (تغيير الاسم، الوصف، إرسال الرسالة، وطرد الأعضاء).',
-                                help: '> 💡 *الأمر:* help\n> *الشرح:* يعرض لك هذه القائمة لشرح الأوامر.',
-                                link: '> 🔗 *الأمر:* link أو .ربط\n> *الشرح:* يفتح جلسة جديدة ويرسل لك كود الربط لتربط رقمك بالبوت.'
+                                help: '> 💡 *الأمر:* help\n> *الشرح:* يعرض لك هذه القائمة لشرح الأوامر.'
                             };
                             const helpReply =
                                 helpData[targetHelp] ||
@@ -1309,12 +1343,12 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
                         }
                     }
                 } catch (err) {
-                    console.error('❌ خطأ في تنفيذ الأمر:', err);
+                    console.error('❌ خطأ في تنفيذ الأمر:', err.message, '\n', err.stack);
                 }
             }
         });
     } catch (err) {
-        console.error(`❌ [Session:${targetPhone}] خطأ فني:`, err.message);
+        console.error(`❌ [Session:${targetPhone}] خطأ فني:`, err.message, '\n', err.stack);
         if (tgUserId) {
             delete tgUserLocks[tgUserId];
             await bot.telegram
@@ -1603,7 +1637,7 @@ bot.on('text', async (ctx) => {
     }
 });
 
-bot.catch((err) => console.error('❌ Telegram bot error:', err?.message || err));
+bot.catch((err) => console.error('❌ Telegram bot error:', err?.message || err, '\n', err?.stack));
 
 // ============================================================
 // ✅ استعادة الجلسات السابقة + التشغيل + الإغلاق المنظم
