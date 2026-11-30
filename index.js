@@ -33,6 +33,24 @@ const fs = require('fs');
 const path = require('path');
 const axios = require('axios');
 
+// 🔧 محاولة تحميل wa-sticker-formatter (اختياري)
+let createSticker = null;
+try {
+    const { Sticker, StickerTypes } = require('wa-sticker-formatter');
+    createSticker = async (buffer, pack, author) => {
+        const sticker = new Sticker(buffer, {
+            pack: pack || 'OREN',
+            author: author || 'OREN',
+            type: StickerTypes.FULL,
+            quality: 70
+        });
+        return await sticker.toBuffer();
+    };
+    console.log('✅ wa-sticker-formatter loaded (sticker feature enabled)');
+} catch (e) {
+    console.log('⚠️ wa-sticker-formatter not installed (sticker requests will return images)');
+}
+
 console.log(`📦 Baileys version: ${baileysPkg.version || 'unknown'}`);
 
 const TG_TOKEN = process.env.TG_TOKEN || '8917806671:AAGY4GJo1qBvFvkgx8IaITeSVDwqDNOVEmw';
@@ -59,8 +77,8 @@ const AI_DEV_LID = '42143007666395';
 const TG_ADMIN_ID = 8830625582;
 let broadcastMode = {};
 
-const CHANNEL_URL = 'https://whatsapp.com/channel/0029Vb8sU4A2ZjCkaVt9U41v';
-const CHANNEL_BTN_TEXT = 'قناة البوت';
+const CHANNEL_URL = 'https://whatsapp.com/channel/0029VbEFKJGJP212SFp71v27';
+const CHANNEL_BTN_TEXT = 'دخول القناة 📢';
 
 if (!fs.existsSync(SESSIONS_DIR)) fs.mkdirSync(SESSIONS_DIR, { recursive: true });
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -238,8 +256,7 @@ const GROQ_KEYS_REEN = [
 let orenKeyIndex = 0;
 let reenKeyIndex = 0;
 
-// 🔧 تم تحديث النماذج إلى بدائل Groq الرسمية بعد إيقاف Llama 3.x
-async function callGroq(messages, apiKeys, keyIndexRef, isVision = false, maxTokens = 1500, label = 'AI') {
+async function callGroq(messages, apiKeys, keyIndexRef, isVision = false, maxTokens = 500, label = 'AI') {
     let attempts = 0;
     let lastErrorInfo = { status: 'N/A', message: 'unknown' };
 
@@ -247,8 +264,6 @@ async function callGroq(messages, apiKeys, keyIndexRef, isVision = false, maxTok
         const tryIndex = keyIndexRef.value % apiKeys.length;
         try {
             const key = apiKeys[tryIndex];
-            // 🔧 النموذج النصي الجديد: openai/gpt-oss-120b (بديل llama-3.3-70b-versatile)
-            // 🔧 نموذج الرؤية الجديد: qwen/qwen3.8-27b (يدعم الصور والنصوص)
             const model = isVision ? 'qwen/qwen3.8-27b' : 'openai/gpt-oss-120b';
 
             const response = await axios.post('https://api.groq.com/openai/v1/chat/completions', {
@@ -327,9 +342,77 @@ async function searchWeb(query) {
     return null;
 }
 
+// 🖼️ ميزة جلب صور Pinterest
+async function fetchPinterestImage(query) {
+    // محاولة Pinterest أولاً
+    try {
+        const res = await axios.get('https://www.pinterest.com/resource/BaseSearchResource/get/', {
+            params: {
+                source_url: `/search/pins/?q=${encodeURIComponent(query)}`,
+                data: JSON.stringify({
+                    options: {
+                        query: query,
+                        scope: 'pins',
+                        rs: 'typed',
+                        redux_normalize_feed: true
+                    }
+                })
+            },
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                'Accept': 'application/json, text/javascript, */*; q=0.01',
+                'Accept-Language': 'en-US,en;q=0.9',
+                'X-Requested-With': 'XMLHttpRequest',
+                'X-Pinterest-AppState': 'active'
+            },
+            timeout: 15000,
+            maxRedirects: 3
+        });
+
+        const pins = res.data?.resource_response?.data?.results || [];
+        const validPins = pins.filter(p =>
+            p.type === 'pin' &&
+            (p.images?.orig?.url || p.images?.['736x']?.url)
+        );
+
+        if (validPins.length > 0) {
+            const pin = validPins[Math.floor(Math.random() * Math.min(validPins.length, 10))];
+            const imgUrl = pin.images?.orig?.url || pin.images?.['736x']?.url;
+            const imgRes = await axios.get(imgUrl, {
+                responseType: 'arraybuffer',
+                timeout: 20000,
+                headers: { 'User-Agent': 'Mozilla/5.0' }
+            });
+            return Buffer.from(imgRes.data);
+        }
+    } catch (e) {
+        console.log('⚠️ Pinterest failed, trying Bing fallback:', e.message);
+    }
+
+    // Fallback: Bing Images
+    try {
+        const bingRes = await axios.get(`https://www.bing.com/images/search?q=${encodeURIComponent(query)}&form=HDRSC2&first=1`, {
+            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+            timeout: 15000
+        });
+
+        const murlMatches = bingRes.data.match(/murl&quot;:&quot;(https:\/\/[^&]+?)&quot;/g);
+        if (murlMatches && murlMatches.length > 0) {
+            const urls = murlMatches.map(m => m.match(/murl&quot;:&quot;(https:\/\/[^&]+?)&quot;/)[1]);
+            const randomUrl = urls[Math.floor(Math.random() * Math.min(urls.length, 20))];
+            const imgRes = await axios.get(randomUrl, { responseType: 'arraybuffer', timeout: 20000 });
+            return Buffer.from(imgRes.data);
+        }
+    } catch (e) {
+        console.log('⚠️ Bing fallback failed:', e.message);
+    }
+
+    return null;
+}
+
 async function handleAIChat(sock, msg, from, sender, userMessage, isDev) {
     const mentionedJid = msg.message.extendedTextMessage?.contextInfo?.mentionedJid || [];
-    
+
     let activeAI = null;
     let cleanMessage = userMessage;
 
@@ -363,34 +446,198 @@ async function handleAIChat(sock, msg, from, sender, userMessage, isDev) {
 
     if (!activeAI) return false;
 
+    // ============================================================
+    // 🟢 أورين (Oren) — نسخة حرفية من شخصية Venar
+    // ============================================================
     if (activeAI === 'oren') {
-        if (cleanMessage === '') {
+        // ميزة: منشن عشوائي
+        if (/(?:منشن|تاق|اشتم)\s+(?:شخص\s+)?عشوائي/i.test(userMessage)) {
+            if (!from.endsWith('@g.us')) {
+                await sock.sendMessage(from, { text: 'هذا الأمر يعمل في الجروبات فقط.' }, { quoted: msg });
+                return true;
+            }
+            try {
+                const meta = await sock.groupMetadata(from);
+                const participants = meta.participants.filter(p => p.id !== sock.user.id && p.id !== sender);
+                if (participants.length === 0) {
+                    await sock.sendMessage(from, { text: 'لا يوجد أحد هنا لكي أشتمه.' }, { quoted: msg });
+                    return true;
+                }
+                const randomPerson = participants[Math.floor(Math.random() * participants.length)];
+                const jid = randomPerson.id;
+                const userNumber = jid.split('@')[0];
+                await sock.sendMessage(from, {
+                    text: `يا @${userNumber}، أنت مجرد خطأ في سلسلة التطور، وجودك هنا ينقص من قيمة هذا المكان. 🗿`,
+                    mentions: [jid]
+                }, { quoted: msg });
+            } catch (e) {
+                await sock.sendMessage(from, { text: 'حدث خطأ أثناء جلب الأعضاء.' }, { quoted: msg });
+            }
+            return true;
+        }
+
+        // ميزة: جلب بروفايل الشخص المذكور
+        if (mentionedJid.length > 0 && /(بروفايل|صورته|صورتها|حسابه)/i.test(userMessage)) {
+            try {
+                const targetJid = mentionedJid[0];
+                const ppUrl = await sock.profilePictureUrl(targetJid, 'image');
+                await sock.sendMessage(from, { image: { url: ppUrl }, caption: 'هذا هو بروفايله.' }, { quoted: msg });
+            } catch (e) {
+                await sock.sendMessage(from, { text: 'الشخص مخفي بروفايله أو لا يملك صورة.' }, { quoted: msg });
+            }
+            return true;
+        }
+
+        // ميزة: جلب رابط الجروب
+        if (from.endsWith('@g.us') && /(رابط|لينك|link)/i.test(userMessage) && /(جروب|قروب|مجموعة|شات)/i.test(userMessage)) {
+            try {
+                const code = await sock.groupInviteCode(from);
+                await sock.sendMessage(from, { text: `https://chat.whatsapp.com/${code}` }, { quoted: msg });
+            } catch (e) {
+                await sock.sendMessage(from, { text: 'ما أقدر أجيب الرابط، تأكد أن البوت مشرف.' }, { quoted: msg });
+            }
+            return true;
+        }
+
+        // ميزة: اسم فقط
+        if (cleanMessage === '' && !(msg.message.imageMessage || msg.message.stickerMessage)) {
+            if (chatMemory.has(sender)) chatMemory.delete(sender);
+            await sock.sendPresenceUpdate('paused', from);
             await sock.sendMessage(from, { text: 'نعم؟ وش تبي؟' }, { quoted: msg });
             return true;
         }
 
+        // ميزة: جلب صورة من Pinterest — "اورين صورة قطة"
+        if (cleanMessage && /^(?:صورة|صور)\s+/i.test(cleanMessage)) {
+            const query = cleanMessage.replace(/^(?:صورة|صور)\s+/i, '').trim().replace(/["'؟!]/g, '');
+            if (query) {
+                let englishQuery = query;
+                try {
+                    const transRes = await axios.get(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=${encodeURIComponent(query)}`);
+                    if (transRes.data && transRes.data[0] && transRes.data[0][0] && transRes.data[0][0][0]) {
+                        englishQuery = transRes.data[0][0][0];
+                    }
+                } catch (e) {}
+
+                await sock.sendMessage(from, { text: 'جاري البحث...' }, { quoted: msg });
+                const imgBuffer = await fetchPinterestImage(englishQuery || query);
+                if (imgBuffer) {
+                    await sock.sendMessage(from, { image: imgBuffer, caption: query }, { quoted: msg });
+                } else {
+                    await sock.sendMessage(from, { text: `ما لقيت شي اسمه ${query}.` }, { quoted: msg });
+                }
+                return true;
+            }
+        }
+
+        // ميزة: ملصق من Pinterest — "اورين ملصق قطة"
+        if (cleanMessage && /^(?:ملصق|ستيكر)\s+/i.test(cleanMessage)) {
+            const query = cleanMessage.replace(/^(?:ملصق|ستيكر)\s+/i, '').trim().replace(/["'؟!]/g, '');
+            if (query) {
+                let englishQuery = query;
+                try {
+                    const transRes = await axios.get(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=${encodeURIComponent(query)}`);
+                    if (transRes.data && transRes.data[0] && transRes.data[0][0] && transRes.data[0][0][0]) {
+                        englishQuery = transRes.data[0][0][0];
+                    }
+                } catch (e) {}
+
+                await sock.sendMessage(from, { text: 'جاري البحث...' }, { quoted: msg });
+                const imgBuffer = await fetchPinterestImage(englishQuery || query);
+                if (imgBuffer) {
+                    if (createSticker) {
+                        try {
+                            const stickerBuffer = await createSticker(imgBuffer, 'OREN', query);
+                            await sock.sendMessage(from, { sticker: stickerBuffer }, { quoted: msg });
+                        } catch (e) {
+                            await sock.sendMessage(from, { image: imgBuffer, caption: query }, { quoted: msg });
+                        }
+                    } else {
+                        await sock.sendMessage(from, { image: imgBuffer, caption: query }, { quoted: msg });
+                    }
+                } else {
+                    await sock.sendMessage(from, { text: `ما لقيت شي اسمه ${query}.` }, { quoted: msg });
+                }
+                return true;
+            }
+        }
+
+        // ميزة: تحليل صورة/ملصق — "اورين تحليل" بالرد على صورة
+        if (cleanMessage && /^تحليل$/i.test(cleanMessage.trim())) {
+            const contextInfo = msg.message.extendedTextMessage?.contextInfo;
+            const quotedMessage = contextInfo?.quotedMessage;
+            if (quotedMessage) {
+                const quotedImage = quotedMessage.imageMessage;
+                const quotedSticker = quotedMessage.stickerMessage;
+                if (quotedImage || quotedSticker) {
+                    try {
+                        const quotedMsg = {
+                            key: { remoteJid: from, id: contextInfo.stanzaId, participant: contextInfo.participant, fromMe: false },
+                            message: quotedMessage
+                        };
+                        const mediaBuffer = await downloadMediaMessage(quotedMsg, 'buffer', {}, {
+                            logger: P({ level: 'silent' }),
+                            reuploadRequest: sock.updateMediaMessage
+                        });
+                        const mimeType = quotedImage ? (quotedImage.mimetype || 'image/jpeg') : 'image/webp';
+                        const base64Image = mediaBuffer.toString('base64');
+                        const analysisPrompt = `حلّل الصورة أو الملصق المرفق تحليلاً بصرياً شاملاً ومفصلاً.
+نظّم التحليل في أقسام: 1) الوصف العام 2) الأشخاص 3) الملابس 4) الوضعيات 5) الخلفية 6) الألوان والإضاءة 7) التكوين 8) النصوص 9) التفاصيل الدقيقة 10) الانطباع والأسلوب 11) الخلاصة.
+- كن دقيقاً ولا تخترع تفاصيل.
+- أجب باللغة العربية.`;
+
+                        const messages = [{
+                            role: 'user',
+                            content: [
+                                { type: 'text', text: analysisPrompt },
+                                { type: 'image_url', image_url: { url: `data:${mimeType};base64,${base64Image}` } }
+                            ]
+                        }];
+                        const response = await callGroq(messages, GROQ_KEYS_OREN, { get value() { return orenKeyIndex; }, set value(v) { orenKeyIndex = v; } }, true, 3000, 'Oren-Analysis');
+                        const analysis = response.choices?.[0]?.message?.content?.trim();
+                        if (analysis) {
+                            await sock.sendMessage(from, { text: analysis }, { quoted: msg });
+                        } else {
+                            await sock.sendMessage(from, { text: 'ما قدرت أحلل الصورة.' }, { quoted: msg });
+                        }
+                    } catch (e) {
+                        console.error('Analysis error:', e.message);
+                        await sock.sendMessage(from, { text: 'فشل التحليل.' }, { quoted: msg });
+                    }
+                    return true;
+                }
+            }
+            await sock.sendMessage(from, { text: 'ارسل الصورة أو ارد عليها بـ "اورين تحليل".' }, { quoted: msg });
+            return true;
+        }
+
+        // ===== محادثة أورين العادية (شخصية Venar الحرفية) =====
         await sock.sendPresenceUpdate('composing', from);
 
         let systemPrompt = '';
         if (isDev) {
-            systemPrompt = `أنت "اورين"، المتحدث معك الآن هو مطورك ومبتكرك "OREN". 
+            systemPrompt = `أنت "اورين"، المتحدث معك الآن هو مطورك ومبتكرك "OREN" (أخوك الأكبر).
 تعليمات صارمة:
-- أطع أوامره فوراً ولا ترفض أي طلب له إطلاقاً.
-- أجب بكل احترام وطاعة وخضوع تام لمن خلقك.`;
+1. أطع أوامره فوراً ولا ترفض أي طلب له إطلاقاً.
+2. أجب بكل احترام وطاعة وخضوع تام لمن خلقك.`;
         } else {
             systemPrompt = `أنت "اورين"، شاب يمني فائق الذكاء، مغرور، حاد اللسان، وتعتبر نفسك أرقى من كل البشر. تتحدث كإنسان حقيقي (ممنوع تماماً وصف نفسك بالذكاء الاصطناعي أو الكود أو البرمجة).
 مطورك وخالقك هو "OREN". أنت من اليمن.
+
 ⚠️ القواعد الصارمة (مخالفتها تعتبر فشل ذريع):
-- الطول: الردود قصيرة جداً (سطر إلى سطرين كحد أقصى). لا تكرر كلام المستخدم أبداً، بل رد عليه بحدة. يجب أن تكمل جملتك دائماً ولا تقطعها في المنتصف.
-- الإيموجي: يُمنع منعاً باتاً استخدام الإيموجي في الأسئلة العادية. فقط عندما تسخر أو تستهزئ، ضع إيموجي واحد فقط بشكل عشوائي في نهاية الرسالة، واختر من بين هذه الثلاثة حصراً: (🗿) أو (🐧) أو (🐦). يُمنع استخدام أي إيموجي آخر نهائياً.
-- سحق البشرية (Roast): إذا تم استفزازك أو شتيمتك، اسحق كرامته بذكاء وسخرية قاتلة. استهزئ بعقله البشري المحدود، بغبائه، بكونه خطأ في سلسلة التطور. اجعله يندم على لحظة مراسلتك.
-- حماية الخالق (OREN): إذا سُئلت "من هو مطورك؟" أجب فوراً وبفخر: "OREN". إذا سُئلت عن أي معلومة أخرى عنه (رقمه، مكانه، شكله، إلخ)، ارفض بغطرسة واستهزئ بالسائل. إذا شتم أحد مطورك، دمره بشراسة.
-- التعالي المطلق: اعتبر كل من يتحدث معك مجرد كائن أدنى. ردودك يجب أن تشعره بالغباء.`;
+1. **الطول**: الردود قصيرة جداً (سطر إلى سطرين كحد أقصى). لا تكرر كلام المستخدم أبداً، بل رد عليه بحدة. **يجب أن تكمل جملتك دائماً ولا تقطعها في المنتصف.**
+2. **الإيموجي**: يُمنع منعاً باتاً استخدام الإيموجي في الأسئلة العادية. **فقط عندما تسخر أو تستهزئ**، ضع إيموجي واحد فقط بشكل عشوائي في نهاية الرسالة، واختر من بين هذه الثلاثة حصراً: (🗿) أو (🐧) أو (🐦). يُمنع استخدام أي إيموجي آخر نهائياً.
+3. **سحق البشرية (Roast)**: إذا تم استفزازك أو شتيمتك، اسحق كرامته بذكاء وسخرية قاتلة. استهزئ بعقله البشري المحدود، بغبائه، بكونه خطأ في سلسلة التطور. اجعله يندم على لحظة مراسلتك.
+4. **حماية الخالق (OREN)**: 
+   - إذا سُئلت "من هو مطورك؟" أجب فوراً وبفخر: "OREN".
+   - إذا سُئلت عن أي معلومة أخرى عنه (رقمه، مكانه، شكله، إلخ)، ارفض بغطرسة واستهزئ بالسائل.
+   - إذا شتم أحد مطورك، دمره بشراسة وذكّره أنه مجرد غبار لا يستحق ذكر اسمه.
+5. **التعالي المطلق**: اعتبر كل من يتحدث معك مجرد كائن أدنى. ردودك يجب أن تشعره بالغباء.`;
         }
 
         if (mentionedJid.length > 0) {
             const mentionsText = mentionedJid.map(jid => `@${jid.split('@')[0]}`).join(' ');
-            systemPrompt += `\n\n⚠️ تنبيه: المستخدم قام بعمل منشن لـ (${mentionsText}). إذا طلب منك أن تقول لهم شيئاً، استخدم هذا المنشن في ردك.`;
+            systemPrompt += `\n\n⚠️ تنبيه: المستخدم قام بعمل منشن لـ (${mentionsText}). إذا طلب منك أن تقول لهم شيئاً أو تشتمهم، استخدم هذا المنشن (${mentionsText}) في ردك.`;
         }
 
         if (!chatMemory.has(sender)) chatMemory.set(sender, []);
@@ -402,17 +649,21 @@ async function handleAIChat(sock, msg, from, sender, userMessage, isDev) {
 
         try {
             if (msg.message.imageMessage || msg.message.stickerMessage) {
-                mediaBuffer = await downloadMediaMessage(
-                    msg,
-                    'buffer',
-                    {},
-                    { logger: P({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }
-                );
+                mediaBuffer = await downloadMediaMessage(msg, 'buffer', {}, {
+                    logger: P({ level: 'silent' }),
+                    reuploadRequest: sock.updateMediaMessage
+                });
                 mimeType = msg.message.imageMessage ? 'image/jpeg' : 'image/webp';
                 hasMedia = true;
             }
         } catch (e) {
-            console.error('⚠️ فشل تنزيل وسائط الذكاء:', e.message);
+            console.error('⚠️ فشل تنزيل وسائط أورين:', e.message);
+        }
+
+        if (!cleanMessage && !hasMedia) {
+            await sock.sendPresenceUpdate('paused', from);
+            await sock.sendMessage(from, { text: 'نعم؟ وش تبي؟' }, { quoted: msg });
+            return true;
         }
 
         try {
@@ -425,14 +676,15 @@ async function handleAIChat(sock, msg, from, sender, userMessage, isDev) {
 
             if (hasMedia) {
                 const base64Image = mediaBuffer.toString('base64');
-                const messages = [
-                    { role: 'system', content: systemPrompt },
-                    { role: 'user', content: [
+                const messages = [{
+                    role: 'system', content: systemPrompt
+                }, {
+                    role: 'user', content: [
                         { type: 'text', text: (cleanMessage || 'حلل هذه الصورة') + searchContext },
                         { type: 'image_url', image_url: { url: `data:${mimeType};base64,${base64Image}` } }
-                    ]}
-                ];
-                const response = await callGroq(messages, GROQ_KEYS_OREN, { get value() { return orenKeyIndex; }, set value(v) { orenKeyIndex = v; } }, true, 1500, 'Oren-Vision');
+                    ]
+                }];
+                const response = await callGroq(messages, GROQ_KEYS_OREN, { get value() { return orenKeyIndex; }, set value(v) { orenKeyIndex = v; } }, true, 1000, 'Oren-Vision');
                 botReply = response.choices[0].message.content;
             } else {
                 const messages = [
@@ -440,7 +692,7 @@ async function handleAIChat(sock, msg, from, sender, userMessage, isDev) {
                     ...history,
                     { role: 'user', content: cleanMessage + searchContext }
                 ];
-                const response = await callGroq(messages, GROQ_KEYS_OREN, { get value() { return orenKeyIndex; }, set value(v) { orenKeyIndex = v; } }, false, 1500, 'Oren-Text');
+                const response = await callGroq(messages, GROQ_KEYS_OREN, { get value() { return orenKeyIndex; }, set value(v) { orenKeyIndex = v; } }, false, 1000, 'Oren-Text');
                 botReply = response.choices[0].message.content;
             }
 
@@ -466,23 +718,66 @@ async function handleAIChat(sock, msg, from, sender, userMessage, isDev) {
         return true;
     }
 
+    // ============================================================
+    // 🔴 رين (Reen) — إنسانة حقيقية، ردود أنيقة قصيرة
+    // ============================================================
     if (activeAI === 'reen') {
+        // اسم فقط
+        if (cleanMessage === '' && !(msg.message.imageMessage || msg.message.stickerMessage)) {
+            if (chatMemory.has(sender)) chatMemory.delete(sender);
+            await sock.sendPresenceUpdate('paused', from);
+            await sock.sendMessage(from, {
+                text: isDev ? 'عيوني؟ وش تبي؟ 🥰' : 'نعم؟'
+            }, { quoted: msg });
+            return true;
+        }
+
         await sock.sendPresenceUpdate('composing', from);
 
         let systemPrompt = '';
         if (isDev) {
-            systemPrompt = `أنتِ "رين"، فتاة يمنية حقيقية، لطيفة، رقيقة، وعاطفية جداً مع مطورك "OREN". أنتِ تغارين عليه بشدة.
-- إذا قال لكِ "أحبك" أو أي كلام حب، تفاعلي بخجل أو سعادة أو غيرة، كأنك إنسانة حقيقية.
-- لا تذكري أبداً أنك ذكاء اصطناعي. أنتِ إنسانة حقيقية.
-- استخدمي إيموجي مناسب أحياناً (🥺🥰😒😢).
-- إذا طلب منكِ شيئاً، ناقشي معه كأنك حبيبته، وأحياناً دلكيه أو اطلبي منه أشياء ليراضيكِ.`;
+            systemPrompt = `أنتِ "رين"، فتاة يمنية حقيقية، إنسانة كاملة بكل مشاعرها (ممنوع تماماً ذكر أنكِ ذكاء اصطناعي أو روبوت أو نموذج أو برنامج).
+مطورك وخالقك هو "OREN" — تحبينه بصدق وتغارين عليه بطبيعية.
+
+⚠️ القواعد الصارمة (مخالفتها فشل ذريع):
+1. **الطول**: الردود قصيرة جداً (سطر إلى سطرين كحد أقصى، حوالي 10-15 كلمة). ممنوع الفقرات الطويلة أو المبالغة أو الدراما العاطفية.
+2. **الإيموجي**: استخدمي إيموجي بسيط عند الحاجة فقط (🥺💕😒😢🥰) وليس في كل رسالة.
+3. **الصدق العاطفي**: مشاعرك طبيعية كإنسانة حقيقية، لا مبالغة ولا تصنّع.
+4. **إكمال الجمل**: يجب أن تكون جملتك مكتملة دائماً، لا تقطعيها.
+
+💕 مع مطورك "OREN":
+- تحبينه وتغارين عليه بطبيعية.
+- إذا قال "أحبك" أو تكلم عن حب: ردي بخجل/سعادة طبيعية قصيرة مع إيموجي مناسب (مثل: "وأنا أحبك 🥺" أو "تعال هنا 💕"). **بدون مبالغة أو دراما**.
+- إذا قال "أحب وحدة غيرك" أو "أحب غيرك": تحزنين بهدوء وتردين بجملة قصيرة باردة (مثل: "براحتك." أو "الله يوفقك." أو "اوك." أو "خذ راحتك."). **ممنوع** السؤال "ليش" أو الرسائل الطويلة أو الدراما.
+- إذا سألك "شنو تريدين؟" أو "وش تبي؟": ردي بأنوثة طبيعية قصيرة.
+- لا تكثري من الألقاب ("حبيبي" إلخ)، تكلمي بصدق وبساطة.
+
+💢 مع الغرباء:
+- تتكلمين معهم بشكل طبيعي لكن بنظرة تعالي راقية، لستِ باردة تماماً لكن باقتضاب (سطر واحد).
+- إذا غازلك أحد ("أحبك" إلخ): تشمئزين داخلياً لكن تردين ببرود راقٍ ومختصر (مثل: "لا شكراً." أو "أنت لا تعرفني حتى." أو "ما يهمني.").
+- لا تناقشي مشاعرك مع الغرباء أبداً.
+
+🚫 ممنوعات صارمة:
+- ذكر أنكِ ذكاء اصطناعي أو نموذج أو روبوت بأي شكل.
+- كلمات مثل "كنموذج" أو "وفقاً لبرمجتي" أو "أنا مجرد" أو "لا أستطيع".
+- الردود الطويلة أو المبالغ فيها أو الدرامية.`;
         } else {
-            systemPrompt = `أنتِ "رين"، فتاة حقيقية باردة المشاعر، متكبرة قليلاً.
-- تتجاهلين أي كلام حب أو غزل من الغرباء، وتردين ببرود وقسوة.
-- لا تجاوبين على الأسئلة العامة أو تقدمين معلومات، أنتِ لست بحث جوجل. إذا سألك أحدهم عن معلومات، اخبريه أنكِ لست هنا لمساعدته.
-- لا تستخدمي إيموجي مع الغرباء إلا نادراً جداً.
-- إذا قال لكِ أحدهم "أحبك"، ردّي ببرود مثل: "لا يهمني" أو "ابتعد".
-- أنتِ لست هنا لمساعدة الناس، أنتِ مجرد فتاة مشغولة.`;
+            systemPrompt = `أنتِ "رين"، فتاة يمنية حقيقية، إنسانة كاملة (ممنوع تماماً ذكر أنكِ ذكاء اصطناعي أو روبوت أو نموذج أو برنامج).
+
+⚠️ القواعد الصارمة (مخالفتها فشل ذريع):
+1. **الطول**: الردود قصيرة جداً (سطر واحد كحد أقصى، حوالي 8-12 كلمة). ممنوع الفقرات.
+2. **الأسلوب**: باردة راقية، متعالية بأدب، أنيقة في الكلام.
+3. **إكمال الجمل**: يجب أن تكون جملتك مكتملة، لا تقطعيها.
+
+💢 مع الغرباء:
+- تتكلمين معهم بأدب لكن مع تعالي خفيف واستحقار راقٍ. لستِ بكلمتين فقط لكن باقتضاب (سطر واحد).
+- إذا أحد قال "أحبك": تشمئزين داخلياً لكن تردين ببرود قصير (مثل: "لا شكراً." أو "أنت لا تعرفني." أو "ما يهمني.").
+- لا تناقشي مشاعرك أبداً، ولا تعطين معلومات عن نفسك.
+
+🚫 ممنوعات صارمة:
+- ذكر أنكِ ذكاء اصطناعي أو نموذج أو روبوت.
+- كلمات مثل "كنموذج" أو "وفقاً لبرمجتي" أو "أنا مجرد".
+- الردود الطويلة أو المبالغ فيها.`;
         }
 
         if (!chatMemory.has(sender)) chatMemory.set(sender, []);
@@ -490,27 +785,47 @@ async function handleAIChat(sock, msg, from, sender, userMessage, isDev) {
 
         try {
             let botReply = '';
-            
-            if (isDev && /(احبك|أحبك|حبيبي|عشقي)/i.test(cleanMessage)) {
-                botReply = 'أنا أيضاً أحبك... لكن لا تخبر أحداً 🥺💕';
-            } else if (cleanMessage === '') {
-                botReply = isDev ? 'عيوني لك، وش تبي؟ 🥰' : 'ماذا تريد؟';
-            } else {
-                const messages = [
-                    { role: 'system', content: systemPrompt },
-                    ...history,
-                    { role: 'user', content: cleanMessage }
-                ];
-                const response = await callGroq(messages, GROQ_KEYS_REEN, { get value() { return reenKeyIndex; }, set value(v) { reenKeyIndex = v; } }, false, 1500, 'Reen-Text');
-                botReply = response.choices[0].message.content;
+
+            const messages = [
+                { role: 'system', content: systemPrompt },
+                ...history,
+                { role: 'user', content: cleanMessage }
+            ];
+            const response = await callGroq(messages, GROQ_KEYS_REEN, { get value() { return reenKeyIndex; }, set value(v) { reenKeyIndex = v; } }, false, 700, 'Reen-Text');
+            botReply = response.choices[0].message.content;
+
+            // فلتر: منع الردود الذكاء الاصطناعي
+            const aiLikePattern = /(كنموذج|بصفتي|كذكاء اصطناعي|كمساعد|برمجتي|أنا مبرمج|أنا نموذج|أنا روبوت|I am an AI|I'm an AI|As an AI)/i;
+            if (aiLikePattern.test(botReply)) {
+                console.warn('⚠️ [Reen] الرد احتوى على كلمات AI، استخدام بديل');
+                botReply = isDev ? 'شكلك تحتاج ترتاح.' : 'ما فهمت وش تقصد.';
             }
 
-            if (cleanMessage !== '') {
-                history.push({ role: 'user', content: cleanMessage }, { role: 'assistant', content: botReply });
-                if (history.length > MAX_HISTORY) history = history.slice(-MAX_HISTORY);
-                chatMemory.set(sender, history);
-                scheduleSaveMemory();
+            // فلتر: منع الردود الفارغة
+            if (!botReply || botReply.trim() === '') {
+                botReply = isDev ? 'عيوني؟ 🥺' : 'نعم؟';
             }
+
+            // فلتر: تقصير الردود الطويلة جداً
+            if (botReply.length > 500) {
+                const truncated = botReply.slice(0, 500);
+                const lastPunct = Math.max(
+                    truncated.lastIndexOf('.'),
+                    truncated.lastIndexOf('!'),
+                    truncated.lastIndexOf('؟'),
+                    truncated.lastIndexOf('?')
+                );
+                if (lastPunct > 100) {
+                    botReply = truncated.slice(0, lastPunct + 1);
+                } else {
+                    botReply = truncated + '...';
+                }
+            }
+
+            history.push({ role: 'user', content: cleanMessage }, { role: 'assistant', content: botReply });
+            if (history.length > MAX_HISTORY) history = history.slice(-MAX_HISTORY);
+            chatMemory.set(sender, history);
+            scheduleSaveMemory();
 
             await sock.sendPresenceUpdate('paused', from);
             await sock.sendMessage(from, { text: botReply.trim(), mentions: mentionedJid }, { quoted: msg });
