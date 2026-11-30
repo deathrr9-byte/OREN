@@ -135,11 +135,13 @@ function findImagePath(filename) {
     return null;
 }
 
-const MENU_PATH = findImagePath('image.jpg');
+// 🔧 إصلاح: دعم "image.jpg" و "image .jpg" (بمسافة قبل النقطة) كـ fallback
+const MENU_PATH = findImagePath('image.jpg') || findImagePath('image .jpg');
 const ZARF_PATH = findImagePath('zarf.png') || findImagePath('zarf.jpg');
 
 const VITA_PATH =
     findImagePath('image.jpg') ||
+    findImagePath('image .jpg') ||
     findImagePath('VITA.jpg') ||
     findImagePath('vita.jpg') ||
     findImagePath('VITA.jpeg') ||
@@ -237,14 +239,18 @@ const GROQ_KEYS_REEN = [
 let orenKeyIndex = 0;
 let reenKeyIndex = 0;
 
-async function callGroq(messages, apiKeys, keyIndexRef, isVision = false, maxTokens = 500) {
+// 🔧 إصلاح جوهري: تسجيل تفاصيل الخطأ الحقيقية من Groq (status + data)
+// + تأخير بسيط بين المحاولات + رسالة خطأ دقيقة
+async function callGroq(messages, apiKeys, keyIndexRef, isVision = false, maxTokens = 500, label = 'AI') {
     let attempts = 0;
-    let lastError = null;
+    let lastErrorInfo = { status: 'N/A', message: 'unknown' };
+
     while (attempts < apiKeys.length) {
+        const tryIndex = keyIndexRef.value % apiKeys.length;
         try {
-            const key = apiKeys[keyIndexRef.value % apiKeys.length];
+            const key = apiKeys[tryIndex];
             const model = isVision ? 'llama-3.2-11b-vision-preview' : 'llama-3.3-70b-versatile';
-            
+
             const response = await axios.post('https://api.groq.com/openai/v1/chat/completions', {
                 model: model,
                 messages: messages,
@@ -257,18 +263,42 @@ async function callGroq(messages, apiKeys, keyIndexRef, isVision = false, maxTok
                 },
                 timeout: 20000
             });
-            
+
+            console.log(`✅ [${label}] نجح الاستدعاء باستخدام المفتاح #${tryIndex} (النموذج: ${model})`);
             return response.data;
         } catch (error) {
-            lastError = error;
-            console.error(`⚠️ خطأ في مفتاح الذكاء:`, error.message);
+            // 🔧 استخراج تفاصيل الخطأ الحقيقية من Groq
+            const status = error.response?.status || error.code || 'NETWORK';
+            const errData = error.response?.data;
+            const errMsg =
+                errData?.error?.message ||
+                errData?.message ||
+                error.message ||
+                'unknown error';
+
+            console.error(`⚠️ [${label}] فشل المفتاح #${tryIndex} | HTTP ${status} | ${errMsg}`);
+            if (errData) {
+                try {
+                    console.error(`   📋 تفاصيل Groq: ${JSON.stringify(errData).slice(0, 500)}`);
+                } catch (e) {}
+            }
+
+            lastErrorInfo = { status, message: errMsg };
+
             keyIndexRef.value++;
             attempts++;
+
             if (attempts >= apiKeys.length) {
-                throw new Error(lastError ? `جميع المفاتيح وصلت للحد الأقصى. آخر خطأ: ${lastError.message}` : 'جميع المفاتيح وصلت للحد الأقصى.');
+                // 🔧 رمي خطأ يحتوي على السبب الحقيقي
+                throw new Error(`[${status}] ${errMsg}`);
             }
+
+            // تأخير بسيط بين المحاولات
+            await delay(500);
         }
     }
+
+    throw new Error(`[${lastErrorInfo.status}] ${lastErrorInfo.message}`);
 }
 
 const MEMORY_FILE = path.join(DATA_DIR, 'ai_memory.json');
@@ -306,7 +336,6 @@ async function handleAIChat(sock, msg, from, sender, userMessage, isDev) {
     let activeAI = null;
     let cleanMessage = userMessage;
 
-    // 🔧 إصلاح: إضافة متغيرات شائعة لاسم "أورين" (مع/بدون همزة، مع/بدون ياء)
     const trimmedUserMsg = userMessage.trim();
     const userMsgLower = trimmedUserMsg.toLowerCase();
     const orenVariants = ['اورين', 'أورين', 'اورن', 'أورن'];
@@ -379,7 +408,6 @@ async function handleAIChat(sock, msg, from, sender, userMessage, isDev) {
 
         try {
             if (msg.message.imageMessage || msg.message.stickerMessage) {
-                // 🔧 إصلاح: إضافة reuploadRequest لضمان تنزيل الوسائط القديمة/المحجوبة
                 mediaBuffer = await downloadMediaMessage(
                     msg,
                     'buffer',
@@ -410,7 +438,7 @@ async function handleAIChat(sock, msg, from, sender, userMessage, isDev) {
                         { type: 'image_url', image_url: { url: `data:${mimeType};base64,${base64Image}` } }
                     ]}
                 ];
-                const response = await callGroq(messages, GROQ_KEYS_OREN, { get value() { return orenKeyIndex; }, set value(v) { orenKeyIndex = v; } }, true, 300);
+                const response = await callGroq(messages, GROQ_KEYS_OREN, { get value() { return orenKeyIndex; }, set value(v) { orenKeyIndex = v; } }, true, 300, 'Oren-Vision');
                 botReply = response.choices[0].message.content;
             } else {
                 const messages = [
@@ -418,7 +446,7 @@ async function handleAIChat(sock, msg, from, sender, userMessage, isDev) {
                     ...history,
                     { role: 'user', content: cleanMessage + searchContext }
                 ];
-                const response = await callGroq(messages, GROQ_KEYS_OREN, { get value() { return orenKeyIndex; }, set value(v) { orenKeyIndex = v; } }, false, 350);
+                const response = await callGroq(messages, GROQ_KEYS_OREN, { get value() { return orenKeyIndex; }, set value(v) { orenKeyIndex = v; } }, false, 350, 'Oren-Text');
                 botReply = response.choices[0].message.content;
             }
 
@@ -437,9 +465,10 @@ async function handleAIChat(sock, msg, from, sender, userMessage, isDev) {
             await sock.sendMessage(from, { text: botReply.trim(), mentions: mentionedJid }, { quoted: msg });
 
         } catch (error) {
-            console.error('❌ [AI Oren] خطأ:', error.message, '\n', error.stack);
+            // 🔧 إصلاح: عرض السبب الحقيقي بدلاً من "جميع المفاتيح وصلت للحد الأقصى"
+            console.error('❌ [AI Oren] فشل نهائي:', error.message, '\n', error.stack);
             await sock.sendPresenceUpdate('paused', from);
-            await sock.sendMessage(from, { text: `⚠️ خطأ: جميع المفاتيح وصلت للحد الأقصى. حاول لاحقاً.` }, { quoted: msg });
+            await sock.sendMessage(from, { text: `⚠️ خطأ: ${error.message}` }, { quoted: msg });
         }
         return true;
     }
@@ -482,7 +511,7 @@ async function handleAIChat(sock, msg, from, sender, userMessage, isDev) {
                     ...history,
                     { role: 'user', content: cleanMessage }
                 ];
-                const response = await callGroq(messages, GROQ_KEYS_REEN, { get value() { return reenKeyIndex; }, set value(v) { reenKeyIndex = v; } }, false, 300);
+                const response = await callGroq(messages, GROQ_KEYS_REEN, { get value() { return reenKeyIndex; }, set value(v) { reenKeyIndex = v; } }, false, 300, 'Reen-Text');
                 botReply = response.choices[0].message.content;
             }
 
@@ -497,9 +526,10 @@ async function handleAIChat(sock, msg, from, sender, userMessage, isDev) {
             await sock.sendMessage(from, { text: botReply.trim(), mentions: mentionedJid }, { quoted: msg });
 
         } catch (error) {
-            console.error('❌ [AI Reen] خطأ:', error.message, '\n', error.stack);
+            // 🔧 إصلاح: عرض السبب الحقيقي بدلاً من "أنا لا أرد على هذا"
+            console.error('❌ [AI Reen] فشل نهائي:', error.message, '\n', error.stack);
             await sock.sendPresenceUpdate('paused', from);
-            await sock.sendMessage(from, { text: `⚠️ أنا لا أرد على هذا.` }, { quoted: msg });
+            await sock.sendMessage(from, { text: `⚠️ خطأ: ${error.message}` }, { quoted: msg });
         }
         return true;
     }
@@ -781,7 +811,6 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
                 const remoteJid = msg.key.remoteJid;
                 if (!remoteJid) continue;
                 const senderJid = jidNormalizedUser(msg.key.participant || remoteJid);
-                // 🔧 إصلاح: إضافة botJid كـfallback لضمان تعرف الأوامر على المالك
                 const botJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : '';
                 const isOwner = msg.key.fromMe
                     || cleanNumber(senderJid) === targetPhone
@@ -952,7 +981,6 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
 
                     if (cmd === 'menu') {
                         await sock.sendMessage(remoteJid, { react: { text: '📜', key: msg.key } }).catch(() => {});
-                        // 🔧 حذف رابط "link" من القائمة
                         const menuText = `> ▪︎ zarf 💣  ▪︎ stats 📊  ▪︎ help 💡`;
                         try {
                             if (MENU_PATH)
@@ -1316,7 +1344,6 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
                                 await reply(formatMsg(helpText));
                             }
                         } else {
-                            // 🔧 حذف عنصر "link" من قائمة المساعدة
                             const helpData = {
                                 menu: '> 📜 *الأمر:* menu\n> *الشرح:* يظهر لك القائمة الرئيسية للأوامر المتاحة في البوت.',
                                 zarf: '> 💣 *الأمر:* zarf\n> *الشرح:* يظهر لك قائمة أوامر التجهيز للزرف (الاسم، الوصف، إلخ).',
