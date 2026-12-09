@@ -10,7 +10,7 @@ process.on('unhandledRejection', (reason, promise) => {
     console.error('⚠️ وعد مرفوض غير معالج:', reason);
 });
 
-// 1. إعداد السيرفر وفتح المنفذ فوراً (لحل مشكلة Render)
+// 1. إعداد السيرفر وفتح المنفذ فوراً
 const express = require('express');
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -39,7 +39,7 @@ const NodeCache = require('node-cache');
 
 const msgRetryCounterCache = new NodeCache();
 
-// 3. التوكن الخاص بك (تم وضعه هنا بناءً على طلبك)
+// 3. التوكن
 const TG_TOKEN = '9005980385:AAH1iIEf4M8uiUX7MsQxmsEUQZXsKhFr_Yw';
 const bot = new Telegraf(TG_TOKEN);
 
@@ -50,6 +50,7 @@ const activeSockets = {};
 const activeIntervals = {};
 const userStates = {};
 const startingSessions = {};
+const logoutSessions = new Set(); // لحظر إعادة الاتصال للجلسات التي تم قطعها يدوياً
 
 function cleanNumber(id) {
     return !id ? '' : id.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
@@ -105,15 +106,27 @@ bot.action('btn_help', async (ctx) => {
 
 bot.action('btn_disconnect', async (ctx) => {
     try { await ctx.answerCbQuery(); } catch (e) {}
+    
+    // إضافة الجلسات لقائمة الحظر لمنع إعادة الاتصال
+    for (const phone of Object.keys(activeSockets)) {
+        logoutSessions.add(phone);
+    }
+
     for (const [phone, sock] of Object.entries(activeSockets)) {
         try { await sock.logout(); } catch (e) {}
         try { fs.rmSync(path.join(SESSIONS_DIR, `session_${phone}`), { recursive: true, force: true }); } catch (e) {}
+        
+        // مسح المؤقتات الخاصة بهذا الرقم
+        for (const key in activeIntervals) {
+            if (key.startsWith(`${phone}_`)) {
+                clearInterval(activeIntervals[key]);
+                delete activeIntervals[key];
+            }
+        }
+        delete activeSockets[phone];
+        delete startingSessions[phone];
     }
-    for (const key in activeIntervals) {
-        clearInterval(activeIntervals[key]);
-        delete activeIntervals[key];
-    }
-    ctx.reply('🗑️ تم قطع اتصال جميع الجلسات وحذفها بنجاح.').catch(() => {});
+    ctx.reply('🗑️ تم قطع اتصال جميع الجلسات وحذفها بنجاح وإيقاف الإرسال.').catch(() => {});
 });
 
 bot.on('text', async (ctx) => {
@@ -129,6 +142,10 @@ bot.on('text', async (ctx) => {
         }
 
         userStates[userId] = { step: 'NONE' };
+        
+        // إزالة الرقم من قائمة الحظر إذا كان المستخدم يريد ربطه من جديد
+        logoutSessions.delete(phone); 
+        
         ctx.reply(`⏳ جاري إنشاء جلسة للرقم +${phone}...`).catch(() => {});
         startUserWhatsAppSession(phone, userId);
     }
@@ -143,10 +160,10 @@ bot.catch((err) => {
 });
 
 // ==========================================
-// إعدادات واتساب (Baileys) والمزامنة
+// إعدادات واتساب (Baileys)
 // ==========================================
 async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
-    if (startingSessions[targetPhone]) return;
+    if (startingSessions[targetPhone] || logoutSessions.has(targetPhone)) return;
     startingSessions[targetPhone] = true;
 
     try {
@@ -184,7 +201,7 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
         if (!sock.authState.creds.registered && tgUserId) {
             setTimeout(async () => {
                 try {
-                    if (sock.authState.creds.registered) return;
+                    if (sock.authState.creds.registered || logoutSessions.has(targetPhone)) return;
                     let code = await sock.requestPairingCode(targetPhone);
                     code = code?.match(/.{1,4}/g)?.join('-') || code;
                     
@@ -214,10 +231,21 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
                 delete activeSockets[targetPhone];
                 delete startingSessions[targetPhone];
+
+                // مسح مؤقتات الإرسال فور انقطاع الاتصال لمنع الرسائل الوهمية
+                for (const key in activeIntervals) {
+                    if (key.startsWith(`${targetPhone}_`)) {
+                        clearInterval(activeIntervals[key]);
+                        delete activeIntervals[key];
+                    }
+                }
                 
-                if (statusCode !== DisconnectReason.loggedOut) {
+                // محاولة إعادة الاتصال فقط إذا لم يتم قطعها يدوياً
+                if (statusCode !== DisconnectReason.loggedOut && !logoutSessions.has(targetPhone)) {
                     setTimeout(() => {
-                        if (!activeSockets[targetPhone]) startUserWhatsAppSession(targetPhone, tgUserId);
+                        if (!activeSockets[targetPhone] && !logoutSessions.has(targetPhone)) {
+                            startUserWhatsAppSession(targetPhone, tgUserId);
+                        }
                     }, 5000);
                 } else {
                     try { fs.rmSync(sessionPath, { recursive: true, force: true }); } catch (e) {}
@@ -250,8 +278,14 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
 
                     sock.sendMessage(remoteJid, { text: '✅ بدأ الإرسال كل ثانيتين...' }, { quoted: msg }).catch(() => {});
 
-                    // الإرسال كل ثانيتين (2000 ملي ثانية)
+                    // الإرسال كل ثانيتين
                     activeIntervals[intervalKey] = setInterval(async () => {
+                        // تأكد أن السوكيت لا يزال متصلاً قبل الإرسال
+                        if (!activeSockets[targetPhone] || logoutSessions.has(targetPhone)) {
+                            clearInterval(activeIntervals[intervalKey]);
+                            delete activeIntervals[intervalKey];
+                            return;
+                        }
                         try {
                             await sock.sendMessage(remoteJid, { text: messageToSend });
                         } catch (e) {}
@@ -285,12 +319,11 @@ const webhookPath = `/telegraf/${bot.secretPathComponent()}`;
 
 app.use(bot.webhookCallback(webhookPath));
 
-// ميزة إبقاء الخادم مستيقظاً (Self-Ping)
 if (WEBHOOK_URL && WEBHOOK_URL.startsWith('http')) {
     setInterval(() => {
         fetch(`${WEBHOOK_URL}/health`).catch(() => {});
         console.log('📡 [Keep-Alive] تم إرسال إشارة لمنع نوم الخادم.');
-    }, 10 * 60 * 1000); // كل 10 دقائق
+    }, 10 * 60 * 1000);
 }
 
 (async () => {
@@ -300,7 +333,6 @@ if (WEBHOOK_URL && WEBHOOK_URL.startsWith('http')) {
         await bot.telegram.setWebhook(`${WEBHOOK_URL}${webhookPath}`);
         console.log('🤖 Telegram bot is running via Webhook!');
         
-        // استعادة الجلسات السابقة
         const dirs = fs.readdirSync(SESSIONS_DIR).filter(d => d.startsWith('session_'));
         for (const dir of dirs) {
             const phone = dir.replace('session_', '');
@@ -311,9 +343,6 @@ if (WEBHOOK_URL && WEBHOOK_URL.startsWith('http')) {
         }
     } catch (err) {
         console.error('❌ Bot launch failed:', err.message);
-        if (err.message.includes('401')) {
-             console.error('🚨 خطأ 401: التوكن المدخل غير صالح أو تم حذفه من BotFather!');
-        }
     }
 })();
 
