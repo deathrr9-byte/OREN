@@ -1,184 +1,308 @@
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason } = require('@whiskeysockets/baileys');
-const TelegramBot = require('node-telegram-bot-api');
-const pino = require('pino');
-const http = require('http'); // إضافة مكتبة HTTP المدمجة
+'use strict';
+
+const dns = require('dns');
+dns.setDefaultResultOrder('ipv4first');
+
+process.on('uncaughtException', (err) => {
+    console.error('⚠️ خطأ غير معالج (تم منع الانهيار):', err.message);
+});
+process.on('unhandledRejection', (reason, promise) => {
+    console.error('⚠️ وعد مرفوض غير معالج:', reason);
+});
+
+const express = require('express');
+const app = express();
+const PORT = process.env.PORT || 3000;
+const WEBHOOK_URL = process.env.WEBHOOK_URL || process.env.RENDER_EXTERNAL_URL || 'https://your-render-url.onrender.com';
+
+const {
+    default: makeWASocket,
+    useMultiFileAuthState,
+    DisconnectReason,
+    Browsers,
+    fetchLatestWaWebVersion,
+    makeCacheableSignalKeyStore,
+    jidNormalizedUser
+} = require('@whiskeysockets/baileys');
+const { Telegraf, Markup } = require('telegraf');
+const P = require('pino');
+const fs = require('fs');
+const path = require('path');
+const NodeCache = require('node-cache');
+
+const msgRetryCounterCache = new NodeCache();
 
 // التوكن الخاص بك
 const TG_TOKEN = process.env.TELEGRAM_TOKEN || '9005980385:AAFybOnOAHEJeKUODEJvRM8JX99ba8f6xTw';
-const bot = new TelegramBot(TG_TOKEN, { polling: true });
+const bot = new Telegraf(TG_TOKEN);
 
-// 🟢 [حل مشكلة Render]: إنشاء خادم ويب وهمي لفتح المنفذ المطلوب
-const PORT = process.env.PORT || 10000;
-http.createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/plain' });
-    res.end('Bot is running!\n');
-}).listen(PORT, '0.0.0.0', () => {
-    console.log(`✅ Port ${PORT} is open and listening for Render health checks.`);
-});
-// =========================================================
+const SESSIONS_DIR = path.join(__dirname, 'sessions');
+if (!fs.existsSync(SESSIONS_DIR)) fs.mkdirSync(SESSIONS_DIR, { recursive: true });
 
-// خرائط لتخزين الجلسات والمؤقتات
-const waSessions = new Map(); // phone => sock
-const activeIntervals = new Map(); // `phone_jid` => intervalId
-const userStates = new Map(); // chatId => 'awaiting_phone'
+// المتغيرات العامة
+const activeSockets = {};
+const activeIntervals = {}; // لتخزين مؤقتات الإرسال
+const userStates = {}; // لحفظ حالة المستخدم في تيليجرام
+const startingSessions = {};
 
-// الأزرار التفاعلية كما في الصورة
-const mainMenu = {
-    reply_markup: {
-        inline_keyboard: [
-            [{ text: '🔗 Link WhatsApp Account', callback_data: 'link_wa' }],
-            [{ text: '📊 Bot Status', callback_data: 'status' }, { text: '💡 Help', callback_data: 'help' }],
-            [{ text: '➕ New Session', callback_data: 'new_session' }, { text: '🗑️ Disconnect Session', callback_data: 'disconnect' }]
-        ]
-    }
-};
-
-// عند إرسال /start
-bot.onText(/\/start/, (msg) => {
-    bot.sendMessage(msg.chat.id, '👈 Please click the "Link WhatsApp Account" button below to get started. 👖\n\nمرحباً بك! استخدم الأزرار أدناه لإدارة جلسات واتساب.', mainMenu);
-});
-
-// التعامل مع ضغطات الأزرار
-bot.on('callback_query', async (query) => {
-    const chatId = query.message.chat.id;
-    const data = query.data;
-
-    if (data === 'link_wa' || data === 'new_session') {
-        userStates.set(chatId, 'awaiting_phone');
-        bot.sendMessage(chatId, '📱 أرسل رقم الهاتف مع رمز الدولة (مثال: 967714267077):');
-    } 
-    else if (data === 'status') {
-        const count = waSessions.size;
-        let statusText = `📊 حالة الجلسات\n\n`;
-        if (count === 0) {
-            statusText += 'لا توجد جلسات مرتبطة حالياً.';
-        } else {
-            for (const [phone] of waSessions.entries()) {
-                statusText += `- +${phone} ✅\n`;
-            }
-        }
-        bot.sendMessage(chatId, statusText);
-    } 
-    else if (data === 'help') {
-        bot.sendMessage(chatId, '💡 طريقة الاستخدام:\n\n1. اربط حساب واتساب عبر زر New Session.\n2. من داخل واتساب (في أي دردشة خاصة أو مجموعة)، أرسل:\n`.بدأ رسالتك` ليبدأ الإرسال كل ثانيتين.\n3. أرسل `.وقف` لإيقاف الإرسال.');
-    } 
-    else if (data === 'disconnect') {
-        if (waSessions.size === 0) {
-            bot.sendMessage(chatId, '⚠️ لا توجد جلسات مفتوحة لقطع اتصالها.');
-        } else {
-            for (const [phone, sock] of waSessions.entries()) {
-                try { sock.logout(); } catch(e) {}
-            }
-            waSessions.clear();
-            activeIntervals.forEach(clearInterval);
-            activeIntervals.clear();
-            bot.sendMessage(chatId, '🗑️ تم قطع اتصال جميع الجلسات وحذفها بنجاح.');
-        }
-    }
-    bot.answerCallbackQuery(query.id);
-});
-
-// استقبال الرسائل النصية من تيليجرام (لأخذ رقم الهاتف)
-bot.on('message', async (msg) => {
-    const chatId = msg.chat.id;
-    const text = msg.text;
-    if (!text || text.startsWith('/')) return;
-
-    if (userStates.get(chatId) === 'awaiting_phone') {
-        userStates.delete(chatId);
-        const phone = text.replace(/\D/g, ''); // إزالة أي رموز أو مسافات
-        
-        if (phone.length < 10) {
-            return bot.sendMessage(chatId, '❌ رقم غير صالح. يرجى إرسال الرقم مع رمز الدولة بدون علامة +.');
-        }
-        
-        bot.sendMessage(chatId, `⏳ جاري إنشاء جلسة للرقم +${phone}...`);
-        startWhatsAppSession(phone, chatId);
-    }
-});
-
-// دالة إنشاء جلسة واتساب جديدة
-async function startWhatsAppSession(phone, chatId) {
-    const sessionPath = `./sessions/${phone}`;
-    const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
-    
-    const sock = makeWASocket({
-        auth: state,
-        printQRInTerminal: false,
-        logger: pino({ level: 'silent' }),
-        browser: ['Ubuntu', 'Chrome', '20.0.0']
-    });
-
-    waSessions.set(phone, sock);
-    sock.ev.on('creds.update', saveCreds);
-
-    if (!sock.authState.creds.registered) {
-        setTimeout(async () => {
-            try {
-                const code = await sock.requestPairingCode(phone);
-                bot.sendMessage(chatId, `🔑 كود الربط للرقم +${phone}:\n\n${code}\n\n📱 افتح واتساب > الأجهزة المرتبطة > ربط برقم الهاتف.`);
-            } catch (err) {
-                bot.sendMessage(chatId, `❌ فشل في الحصول على كود الربط. تأكد من صحة الرقم.`);
-                waSessions.delete(phone);
-            }
-        }, 3000);
-    }
-
-    sock.ev.on('connection.update', (update) => {
-        const { connection, lastDisconnect } = update;
-        if (connection === 'close') {
-            const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
-            if (shouldReconnect) {
-                startWhatsAppSession(phone, chatId);
-            } else {
-                waSessions.delete(phone);
-                bot.sendMessage(chatId, `🚪 تم تسجيل الخروج من الرقم +${phone}.`);
-            }
-        } else if (connection === 'open') {
-            bot.sendMessage(chatId, `✅ تم ربط الواتساب بنجاح للرقم +${phone}! البوت جاهز.`);
-        }
-    });
-
-    sock.ev.on('messages.upsert', async ({ messages }) => {
-        const m = messages[0];
-        if (!m.message) return;
-        
-        const text = m.message.conversation || m.message.extendedTextMessage?.text;
-        if (!text) return;
-        
-        const jid = m.key.remoteJid;
-        const intervalKey = `${phone}_${jid}`;
-
-        if (text.startsWith('.بدأ')) {
-            const messageToSend = text.replace('.بدأ', '').trim();
-            if (!messageToSend) {
-                return sock.sendMessage(jid, { text: '❌ يرجى كتابة رسالة بعد الأمر.' });
-            }
-
-            if (activeIntervals.has(intervalKey)) {
-                clearInterval(activeIntervals.get(intervalKey));
-            }
-
-            sock.sendMessage(jid, { text: '✅ بدأ الإرسال كل ثانيتين...' });
-
-            const interval = setInterval(async () => {
-                try {
-                    await sock.sendMessage(jid, { text: messageToSend });
-                } catch (e) {}
-            }, 2000);
-            
-            activeIntervals.set(intervalKey, interval);
-        } 
-        else if (text === '.وقف') {
-            if (activeIntervals.has(intervalKey)) {
-                clearInterval(activeIntervals.get(intervalKey));
-                activeIntervals.delete(intervalKey);
-                sock.sendMessage(jid, { text: '🛑 تم إيقاف الإرسال.' });
-            } else {
-                sock.sendMessage(jid, { text: 'ℹ️ لا يوجد إرسال نشط.' });
-            }
-        }
-    });
+function cleanNumber(id) {
+    return !id ? '' : id.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
 }
 
-console.log('🤖 Telegram Bot is running and listening for commands...');
+// ==========================================
+// 🟢 إعدادات تيليجرام والأزرار
+// ==========================================
+const mainMenuText = `👋 *Welcome to Bot*\n\nمرحباً بك! استخدم الأزرار أدناه لإدارة جلسات واتساب الخاصة بك.`;
+
+function getMainMenuKeyboard() {
+    return Markup.inlineKeyboard([
+        [Markup.button.callback('🔗 Link WhatsApp Account 🔗', 'btn_link')],
+        [Markup.button.callback('📊 Bot Status', 'btn_status'), Markup.button.callback('💡 Help', 'btn_help')],
+        [Markup.button.callback('➕ New Session', 'btn_new'), Markup.button.callback('🗑️ Disconnect Session', 'btn_disconnect')]
+    ]);
+}
+
+bot.start((ctx) => {
+    ctx.reply(mainMenuText, { parse_mode: 'Markdown', ...getMainMenuKeyboard() }).catch(() => {});
+});
+
+bot.action('btn_link', async (ctx) => {
+    try { await ctx.answerCbQuery(); } catch (e) {}
+    userStates[ctx.from.id] = { step: 'WAITING_PHONE' };
+    ctx.reply('📱 أرسل رقم الهاتف مع رمز الدولة (مثال: 967714267077):').catch(() => {});
+});
+
+bot.action('btn_new', async (ctx) => {
+    try { await ctx.answerCbQuery(); } catch (e) {}
+    userStates[ctx.from.id] = { step: 'WAITING_PHONE' };
+    ctx.reply('📱 أرسل رقم الهاتف الجديد مع رمز الدولة (مثال: 967714267077):').catch(() => {});
+});
+
+bot.action('btn_status', async (ctx) => {
+    try { await ctx.answerCbQuery(); } catch (e) {}
+    const activeCount = Object.keys(activeSockets).length;
+    let text = `📊 *حالة الجلسات*\n\n`;
+    if (activeCount === 0) {
+        text += `لا توجد جلسات مرتبطة حالياً.`;
+    } else {
+        for (const phone of Object.keys(activeSockets)) {
+            text += `✅ +${phone} (متصل)\n`;
+        }
+    }
+    ctx.reply(text, { parse_mode: 'Markdown' }).catch(() => {});
+});
+
+bot.action('btn_help', async (ctx) => {
+    try { await ctx.answerCbQuery(); } catch (e) {}
+    ctx.reply('💡 *طريقة الاستخدام:*\n\n1. اربط حساب واتساب عبر زر New Session.\n2. من داخل أي دردشة في الواتساب، أرسل:\n`.بدأ رسالتك` ليبدأ الإرسال كل ثانيتين.\n3. أرسل `.وقف` لإيقاف الإرسال.', { parse_mode: 'Markdown' }).catch(() => {});
+});
+
+bot.action('btn_disconnect', async (ctx) => {
+    try { await ctx.answerCbQuery(); } catch (e) {}
+    for (const [phone, sock] of Object.entries(activeSockets)) {
+        try { await sock.logout(); } catch (e) {}
+        try { fs.rmSync(path.join(SESSIONS_DIR, `session_${phone}`), { recursive: true, force: true }); } catch (e) {}
+    }
+    for (const key in activeIntervals) {
+        clearInterval(activeIntervals[key]);
+        delete activeIntervals[key];
+    }
+    ctx.reply('🗑️ تم قطع اتصال جميع الجلسات وحذفها بنجاح.').catch(() => {});
+});
+
+bot.on('text', async (ctx) => {
+    const userId = ctx.from.id;
+    const text = ctx.message.text.trim();
+    if (text.startsWith('/')) return;
+
+    const state = userStates[userId];
+    if (state && state.step === 'WAITING_PHONE') {
+        const phone = cleanNumber(text);
+        if (phone.length < 9 || phone.length > 15) {
+            return ctx.reply('❌ رقم غير صالح. يرجى إرسال الرقم مع رمز الدولة بدون علامة +.').catch(() => {});
+        }
+
+        userStates[userId] = { step: 'NONE' };
+        ctx.reply(`⏳ جاري إنشاء جلسة للرقم +${phone}...`).catch(() => {});
+        startUserWhatsAppSession(phone, userId);
+    }
+});
+
+bot.catch((err) => {
+    if (err.response && err.response.error_code === 429) {
+        console.warn(`⚠️ [Telegram] Too Many Requests.`);
+    } else {
+        console.error('❌ Telegram bot error:', err?.message || err);
+    }
+});
+
+// ==========================================
+// 🟢 إعدادات واتساب (Baileys) والمزامنة
+// ==========================================
+async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
+    if (startingSessions[targetPhone]) return;
+    startingSessions[targetPhone] = true;
+
+    try {
+        if (activeSockets[targetPhone]) {
+            try { activeSockets[targetPhone].end(); } catch (e) {}
+            delete activeSockets[targetPhone];
+        }
+
+        const sessionPath = path.join(SESSIONS_DIR, `session_${targetPhone}`);
+        const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
+
+        let version;
+        try {
+            const latest = await fetchLatestWaWebVersion();
+            version = latest.version;
+        } catch (e) {}
+
+        const sockConfig = {
+            auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, P({ level: 'silent' })) },
+            logger: P({ level: 'silent' }),
+            printQRInTerminal: false,
+            browser: Browsers.ubuntu('Chrome'),
+            syncFullHistory: false,
+            markOnlineOnConnect: false,
+            msgRetryCounterCache: msgRetryCounterCache,
+            getMessage: async () => ({ conversation: '' })
+        };
+        if (version) sockConfig.version = version;
+
+        const sock = makeWASocket(sockConfig);
+        activeSockets[targetPhone] = sock;
+        sock.ev.on('creds.update', saveCreds);
+
+        // طلب كود الربط
+        if (!sock.authState.creds.registered && tgUserId) {
+            setTimeout(async () => {
+                try {
+                    if (sock.authState.creds.registered) return;
+                    let code = await sock.requestPairingCode(targetPhone);
+                    code = code?.match(/.{1,4}/g)?.join('-') || code;
+                    
+                    await bot.telegram.sendMessage(
+                        tgUserId, 
+                        `🔑 *كود الربط للرقم +${targetPhone}:*\n\n📌 \`${code}\`\n\n1️⃣ افتح واتساب -> الأجهزة المرتبطة.\n2️⃣ ربط جهاز -> الربط برقم الهاتف.\n3️⃣ أدخل هذا الكود.`, 
+                        { parse_mode: 'Markdown' }
+                    ).catch(() => {});
+                } catch (err) {
+                    console.error('Pairing error:', err.message);
+                    delete startingSessions[targetPhone];
+                }
+            }, 3000);
+        }
+
+        sock.ev.on('connection.update', async (update) => {
+            const { connection, lastDisconnect } = update;
+            
+            if (connection === 'open') {
+                delete startingSessions[targetPhone];
+                if (tgUserId) {
+                    await bot.telegram.sendMessage(tgUserId, `✅ *تم ربط الواتساب بنجاح للرقم +${targetPhone}!*`, { parse_mode: 'Markdown' }).catch(() => {});
+                }
+            }
+
+            if (connection === 'close') {
+                const statusCode = lastDisconnect?.error?.output?.statusCode;
+                delete activeSockets[targetPhone];
+                delete startingSessions[targetPhone];
+                
+                if (statusCode !== DisconnectReason.loggedOut) {
+                    setTimeout(() => {
+                        if (!activeSockets[targetPhone]) startUserWhatsAppSession(targetPhone, tgUserId);
+                    }, 5000);
+                } else {
+                    try { fs.rmSync(sessionPath, { recursive: true, force: true }); } catch (e) {}
+                }
+            }
+        });
+
+        // 🟢 استقبال أوامر الواتساب (.بدأ و .وقف)
+        sock.ev.on('messages.upsert', async (m) => {
+            if (m.type !== 'notify') return;
+            for (const msg of m.messages) {
+                if (!msg.message) continue;
+                const remoteJid = msg.key.remoteJid;
+                const text = msg.message.conversation || msg.message.extendedTextMessage?.text || '';
+                
+                if (!text) continue;
+
+                const intervalKey = `${targetPhone}_${remoteJid}`;
+
+                // أمر البدء
+                if (text.startsWith('.بدأ')) {
+                    const messageToSend = text.replace('.بدأ', '').trim();
+                    if (!messageToSend) {
+                        return sock.sendMessage(remoteJid, { text: '❌ يرجى كتابة رسالة بعد الأمر.' }, { quoted: msg }).catch(() => {});
+                    }
+
+                    if (activeIntervals[intervalKey]) {
+                        clearInterval(activeIntervals[intervalKey]);
+                    }
+
+                    sock.sendMessage(remoteJid, { text: '✅ بدأ الإرسال كل ثانيتين...' }, { quoted: msg }).catch(() => {});
+
+                    // الإرسال كل ثانيتين (2000 ملي ثانية)
+                    activeIntervals[intervalKey] = setInterval(async () => {
+                        try {
+                            await sock.sendMessage(remoteJid, { text: messageToSend });
+                        } catch (e) {
+                            // تجاهل الأخطاء للحفاظ على الاستمرارية
+                        }
+                    }, 2000);
+                }
+                
+                // أمر التوقف
+                else if (text === '.وقف') {
+                    if (activeIntervals[intervalKey]) {
+                        clearInterval(activeIntervals[intervalKey]);
+                        delete activeIntervals[intervalKey];
+                        sock.sendMessage(remoteJid, { text: '🛑 تم إيقاف الإرسال.' }, { quoted: msg }).catch(() => {});
+                    } else {
+                        sock.sendMessage(remoteJid, { text: 'ℹ️ لا يوجد إرسال نشط في هذه الدردشة.' }, { quoted: msg }).catch(() => {});
+                    }
+                }
+            }
+        });
+
+    } catch (err) {
+        console.error(`❌ [Session:${targetPhone}] خطأ:`, err.message);
+        delete startingSessions[targetPhone];
+    }
+}
+
+// ==========================================
+// 🟢 تشغيل الخادم (Webhook) لحل مشكلة Render
+// ==========================================
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+const webhookPath = `/telegraf/${bot.secretPathComponent()}`;
+
+app.use(bot.webhookCallback(webhookPath));
+app.get('/health', (req, res) => res.status(200).send('OK'));
+
+const server = app.listen(PORT, '0.0.0.0', async () => {
+    console.log(`🌐 Web server running on port ${PORT}`);
+    try {
+        await sleep(2000);
+        await bot.telegram.deleteWebhook({ drop_pending_updates: true });
+        await bot.telegram.setWebhook(`${WEBHOOK_URL}${webhookPath}`);
+        console.log('🤖 Telegram bot is running via Webhook!');
+        
+        // استعادة الجلسات السابقة
+        const dirs = fs.readdirSync(SESSIONS_DIR).filter(d => d.startsWith('session_'));
+        for (const dir of dirs) {
+            const phone = dir.replace('session_', '');
+            if (fs.existsSync(path.join(SESSIONS_DIR, dir, 'creds.json'))) {
+                console.log(`♻️ استعادة الجلسة المحفوظة للرقم +${phone}`);
+                startUserWhatsAppSession(phone, null);
+            }
+        }
+    } catch (err) {
+        console.error('❌ Bot launch failed:', err.message);
+    }
+});
+
+process.once('SIGINT', () => { bot.stop('SIGINT'); server.close(() => process.exit(0)); });
+process.once('SIGTERM', () => { bot.stop('SIGTERM'); server.close(() => process.exit(0)); });
