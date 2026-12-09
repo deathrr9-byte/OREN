@@ -1,11 +1,21 @@
 const { default: makeWASocket, useMultiFileAuthState, DisconnectReason } = require('@whiskeysockets/baileys');
 const TelegramBot = require('node-telegram-bot-api');
 const pino = require('pino');
-const fs = require('fs');
+const http = require('http'); // إضافة مكتبة HTTP المدمجة
 
 // التوكن الخاص بك
 const TG_TOKEN = process.env.TELEGRAM_TOKEN || '9005980385:AAFybOnOAHEJeKUODEJvRM8JX99ba8f6xTw';
 const bot = new TelegramBot(TG_TOKEN, { polling: true });
+
+// 🟢 [حل مشكلة Render]: إنشاء خادم ويب وهمي لفتح المنفذ المطلوب
+const PORT = process.env.PORT || 10000;
+http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('Bot is running!\n');
+}).listen(PORT, '0.0.0.0', () => {
+    console.log(`✅ Port ${PORT} is open and listening for Render health checks.`);
+});
+// =========================================================
 
 // خرائط لتخزين الجلسات والمؤقتات
 const waSessions = new Map(); // phone => sock
@@ -94,7 +104,7 @@ async function startWhatsAppSession(phone, chatId) {
     
     const sock = makeWASocket({
         auth: state,
-        printQRInTerminal: false, // إيقاف QR لاستخدام كود الربط
+        printQRInTerminal: false,
         logger: pino({ level: 'silent' }),
         browser: ['Ubuntu', 'Chrome', '20.0.0']
     });
@@ -102,7 +112,6 @@ async function startWhatsAppSession(phone, chatId) {
     waSessions.set(phone, sock);
     sock.ev.on('creds.update', saveCreds);
 
-    // طلب كود الربط إذا لم يكن الرقم مسجل مسبقاً
     if (!sock.authState.creds.registered) {
         setTimeout(async () => {
             try {
@@ -115,13 +124,12 @@ async function startWhatsAppSession(phone, chatId) {
         }, 3000);
     }
 
-    // مراقبة حالة الاتصال
     sock.ev.on('connection.update', (update) => {
         const { connection, lastDisconnect } = update;
         if (connection === 'close') {
             const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
             if (shouldReconnect) {
-                startWhatsAppSession(phone, chatId); // إعادة الاتصال التلقائي
+                startWhatsAppSession(phone, chatId);
             } else {
                 waSessions.delete(phone);
                 bot.sendMessage(chatId, `🚪 تم تسجيل الخروج من الرقم +${phone}.`);
@@ -131,7 +139,6 @@ async function startWhatsAppSession(phone, chatId) {
         }
     });
 
-    // استقبال أوامر الواتساب (.بدأ و .وقف)
     sock.ev.on('messages.upsert', async ({ messages }) => {
         const m = messages[0];
         if (!m.message) return;
@@ -139,35 +146,29 @@ async function startWhatsAppSession(phone, chatId) {
         const text = m.message.conversation || m.message.extendedTextMessage?.text;
         if (!text) return;
         
-        const jid = m.key.remoteJid; // المكان الذي كُتب فيه الأمر (خاص أو مجموعة)
+        const jid = m.key.remoteJid;
         const intervalKey = `${phone}_${jid}`;
 
-        // أمر البدء
         if (text.startsWith('.بدأ')) {
             const messageToSend = text.replace('.بدأ', '').trim();
             if (!messageToSend) {
                 return sock.sendMessage(jid, { text: '❌ يرجى كتابة رسالة بعد الأمر.' });
             }
 
-            // إيقاف أي مؤقت قديم لنفس الدردشة لتجنب التداخل
             if (activeIntervals.has(intervalKey)) {
                 clearInterval(activeIntervals.get(intervalKey));
             }
 
             sock.sendMessage(jid, { text: '✅ بدأ الإرسال كل ثانيتين...' });
 
-            // الإرسال كل ثانيتين (2000 ملي ثانية)
             const interval = setInterval(async () => {
                 try {
                     await sock.sendMessage(jid, { text: messageToSend });
-                } catch (e) {
-                    // تجاهل الأخطاء أثناء الإرسال للحفاظ على استمرارية البوت
-                }
+                } catch (e) {}
             }, 2000);
             
             activeIntervals.set(intervalKey, interval);
         } 
-        // أمر التوقف
         else if (text === '.وقف') {
             if (activeIntervals.has(intervalKey)) {
                 clearInterval(activeIntervals.get(intervalKey));
