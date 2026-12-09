@@ -13,7 +13,7 @@ process.on('unhandledRejection', (reason, promise) => {
 const express = require('express');
 const app = express();
 const PORT = process.env.PORT || 3000;
-const WEBHOOK_URL = process.env.WEBHOOK_URL || process.env.RENDER_EXTERNAL_URL || 'https://your-render-url.onrender.com';
+const WEBHOOK_URL = process.env.RENDER_EXTERNAL_URL || process.env.WEBHOOK_URL;
 
 const {
     default: makeWASocket,
@@ -21,8 +21,7 @@ const {
     DisconnectReason,
     Browsers,
     fetchLatestWaWebVersion,
-    makeCacheableSignalKeyStore,
-    jidNormalizedUser
+    makeCacheableSignalKeyStore
 } = require('@whiskeysockets/baileys');
 const { Telegraf, Markup } = require('telegraf');
 const P = require('pino');
@@ -32,8 +31,12 @@ const NodeCache = require('node-cache');
 
 const msgRetryCounterCache = new NodeCache();
 
-// التوكن الخاص بك
-const TG_TOKEN = process.env.TELEGRAM_TOKEN || '9005980385:AAFybOnOAHEJeKUODEJvRM8JX99ba8f6xTw';
+// ❗ جلب التوكن من متغيرات البيئة (بدون كتابته في الكود)
+const TG_TOKEN = process.env.TELEGRAM_TOKEN;
+if (!TG_TOKEN) {
+    console.error('❌ خطأ: لم يتم العثور على TELEGRAM_TOKEN في متغيرات البيئة!');
+    process.exit(1);
+}
 const bot = new Telegraf(TG_TOKEN);
 
 const SESSIONS_DIR = path.join(__dirname, 'sessions');
@@ -274,7 +277,7 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
 }
 
 // ==========================================
-// 🟢 تشغيل الخادم (Webhook) لحل مشكلة Render
+// 🟢 تشغيل الخادم (Webhook) + منع النوم في Render
 // ==========================================
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 const webhookPath = `/telegraf/${bot.secretPathComponent()}`;
@@ -284,6 +287,15 @@ app.get('/health', (req, res) => res.status(200).send('OK'));
 
 const server = app.listen(PORT, '0.0.0.0', async () => {
     console.log(`🌐 Web server running on port ${PORT}`);
+    
+    // ✅ ميزة إبقاء الخادم مستيقظاً (Self-Ping)
+    if (WEBHOOK_URL && WEBHOOK_URL.startsWith('http')) {
+        setInterval(() => {
+            fetch(`${WEBHOOK_URL}/health`).catch(() => {});
+            console.log('📡 [Keep-Alive] تم إرسال إشارة لمنع نوم الخادم.');
+        }, 10 * 60 * 1000); // كل 10 دقائق
+    }
+
     try {
         await sleep(2000);
         await bot.telegram.deleteWebhook({ drop_pending_updates: true });
