@@ -10,11 +10,19 @@ process.on('unhandledRejection', (reason, promise) => {
     console.error('⚠️ وعد مرفوض غير معالج:', reason);
 });
 
+// 1. إعداد السيرفر وفتح المنفذ فوراً (لحل مشكلة Render)
 const express = require('express');
 const app = express();
 const PORT = process.env.PORT || 3000;
 const WEBHOOK_URL = process.env.RENDER_EXTERNAL_URL || process.env.WEBHOOK_URL;
 
+app.get('/health', (req, res) => res.status(200).send('OK'));
+
+const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`✅ Port ${PORT} is open and listening for Render.`);
+});
+
+// 2. استدعاء المكتبات
 const {
     default: makeWASocket,
     useMultiFileAuthState,
@@ -31,21 +39,16 @@ const NodeCache = require('node-cache');
 
 const msgRetryCounterCache = new NodeCache();
 
-// ❗ جلب التوكن من متغيرات البيئة (بدون كتابته في الكود)
-const TG_TOKEN = process.env.TELEGRAM_TOKEN;
-if (!TG_TOKEN) {
-    console.error('❌ خطأ: لم يتم العثور على TELEGRAM_TOKEN في متغيرات البيئة!');
-    process.exit(1);
-}
+// 3. التوكن الخاص بك (تم وضعه هنا بناءً على طلبك)
+const TG_TOKEN = '9005980385:AAH1iIEf4M8uiUX7MsQxmsEUQZXsKhFr_Yw';
 const bot = new Telegraf(TG_TOKEN);
 
 const SESSIONS_DIR = path.join(__dirname, 'sessions');
 if (!fs.existsSync(SESSIONS_DIR)) fs.mkdirSync(SESSIONS_DIR, { recursive: true });
 
-// المتغيرات العامة
 const activeSockets = {};
-const activeIntervals = {}; // لتخزين مؤقتات الإرسال
-const userStates = {}; // لحفظ حالة المستخدم في تيليجرام
+const activeIntervals = {};
+const userStates = {};
 const startingSessions = {};
 
 function cleanNumber(id) {
@@ -53,7 +56,7 @@ function cleanNumber(id) {
 }
 
 // ==========================================
-// 🟢 إعدادات تيليجرام والأزرار
+// إعدادات تيليجرام والأزرار
 // ==========================================
 const mainMenuText = `👋 *Welcome to Bot*\n\nمرحباً بك! استخدم الأزرار أدناه لإدارة جلسات واتساب الخاصة بك.`;
 
@@ -140,7 +143,7 @@ bot.catch((err) => {
 });
 
 // ==========================================
-// 🟢 إعدادات واتساب (Baileys) والمزامنة
+// إعدادات واتساب (Baileys) والمزامنة
 // ==========================================
 async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
     if (startingSessions[targetPhone]) return;
@@ -189,7 +192,7 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
                         tgUserId, 
                         `🔑 *كود الربط للرقم +${targetPhone}:*\n\n📌 \`${code}\`\n\n1️⃣ افتح واتساب -> الأجهزة المرتبطة.\n2️⃣ ربط جهاز -> الربط برقم الهاتف.\n3️⃣ أدخل هذا الكود.`, 
                         { parse_mode: 'Markdown' }
-                    ).catch(() => {});
+                    ).catch((e) => console.error("خطأ إرسال الكود:", e.message));
                 } catch (err) {
                     console.error('Pairing error:', err.message);
                     delete startingSessions[targetPhone];
@@ -222,7 +225,7 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
             }
         });
 
-        // 🟢 استقبال أوامر الواتساب (.بدأ و .وقف)
+        // استقبال أوامر الواتساب (.بدأ و .وقف)
         sock.ev.on('messages.upsert', async (m) => {
             if (m.type !== 'notify') return;
             for (const msg of m.messages) {
@@ -251,9 +254,7 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
                     activeIntervals[intervalKey] = setInterval(async () => {
                         try {
                             await sock.sendMessage(remoteJid, { text: messageToSend });
-                        } catch (e) {
-                            // تجاهل الأخطاء للحفاظ على الاستمرارية
-                        }
+                        } catch (e) {}
                     }, 2000);
                 }
                 
@@ -277,25 +278,22 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
 }
 
 // ==========================================
-// 🟢 تشغيل الخادم (Webhook) + منع النوم في Render
+// تشغيل تيليجرام (Webhook) وإبقاء الخادم مستيقظاً
 // ==========================================
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 const webhookPath = `/telegraf/${bot.secretPathComponent()}`;
 
 app.use(bot.webhookCallback(webhookPath));
-app.get('/health', (req, res) => res.status(200).send('OK'));
 
-const server = app.listen(PORT, '0.0.0.0', async () => {
-    console.log(`🌐 Web server running on port ${PORT}`);
-    
-    // ✅ ميزة إبقاء الخادم مستيقظاً (Self-Ping)
-    if (WEBHOOK_URL && WEBHOOK_URL.startsWith('http')) {
-        setInterval(() => {
-            fetch(`${WEBHOOK_URL}/health`).catch(() => {});
-            console.log('📡 [Keep-Alive] تم إرسال إشارة لمنع نوم الخادم.');
-        }, 10 * 60 * 1000); // كل 10 دقائق
-    }
+// ميزة إبقاء الخادم مستيقظاً (Self-Ping)
+if (WEBHOOK_URL && WEBHOOK_URL.startsWith('http')) {
+    setInterval(() => {
+        fetch(`${WEBHOOK_URL}/health`).catch(() => {});
+        console.log('📡 [Keep-Alive] تم إرسال إشارة لمنع نوم الخادم.');
+    }, 10 * 60 * 1000); // كل 10 دقائق
+}
 
+(async () => {
     try {
         await sleep(2000);
         await bot.telegram.deleteWebhook({ drop_pending_updates: true });
@@ -313,8 +311,11 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
         }
     } catch (err) {
         console.error('❌ Bot launch failed:', err.message);
+        if (err.message.includes('401')) {
+             console.error('🚨 خطأ 401: التوكن المدخل غير صالح أو تم حذفه من BotFather!');
+        }
     }
-});
+})();
 
 process.once('SIGINT', () => { bot.stop('SIGINT'); server.close(() => process.exit(0)); });
 process.once('SIGTERM', () => { bot.stop('SIGTERM'); server.close(() => process.exit(0)); });
