@@ -46,11 +46,15 @@ const bot = new Telegraf(TG_TOKEN);
 const SESSIONS_DIR = path.join(__dirname, 'sessions');
 if (!fs.existsSync(SESSIONS_DIR)) fs.mkdirSync(SESSIONS_DIR, { recursive: true });
 
+// الحد الأقصى للأرقام (3 أرقام كحد أقصى)
+const MAX_SESSIONS = 3;
+
 const activeSockets = {};
 const activeIntervals = {};
 const userStates = {};
 const startingSessions = {};
-const logoutSessions = new Set(); // لحظر إعادة الاتصال للجلسات التي تم قطعها يدوياً
+const logoutSessions = new Set(); 
+const notifiedSessions = new Set(); 
 
 function cleanNumber(id) {
     return !id ? '' : id.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
@@ -59,7 +63,7 @@ function cleanNumber(id) {
 // ==========================================
 // إعدادات تيليجرام والأزرار
 // ==========================================
-const mainMenuText = `👋 *Welcome to Bot*\n\nمرحباً بك! استخدم الأزرار أدناه لإدارة جلسات واتساب الخاصة بك.`;
+const mainMenuText = `👋 *Welcome to Bot*\n\nمرحباً بك! استخدم الأزرار أدناه لإدارة جلسات واتساب الخاصة بك.\n\n📌 *ملاحظة:* يمكنك ربط حتى 3 أرقام في نفس الوقت.`;
 
 function getMainMenuKeyboard() {
     return Markup.inlineKeyboard([
@@ -75,12 +79,18 @@ bot.start((ctx) => {
 
 bot.action('btn_link', async (ctx) => {
     try { await ctx.answerCbQuery(); } catch (e) {}
+    if (Object.keys(activeSockets).length >= MAX_SESSIONS) {
+        return ctx.reply(`❌ عذراً، البوت وصل للحد الأقصى (${MAX_SESSIONS} أرقام). قم بفصل جلسة أولاً.`);
+    }
     userStates[ctx.from.id] = { step: 'WAITING_PHONE' };
     ctx.reply('📱 أرسل رقم الهاتف مع رمز الدولة (مثال: 967714267077):').catch(() => {});
 });
 
 bot.action('btn_new', async (ctx) => {
     try { await ctx.answerCbQuery(); } catch (e) {}
+    if (Object.keys(activeSockets).length >= MAX_SESSIONS) {
+        return ctx.reply(`❌ عذراً، البوت وصل للحد الأقصى (${MAX_SESSIONS} أرقام). قم بفصل جلسة أولاً.`);
+    }
     userStates[ctx.from.id] = { step: 'WAITING_PHONE' };
     ctx.reply('📱 أرسل رقم الهاتف الجديد مع رمز الدولة (مثال: 967714267077):').catch(() => {});
 });
@@ -96,6 +106,7 @@ bot.action('btn_status', async (ctx) => {
             text += `✅ +${phone} (متصل)\n`;
         }
     }
+    text += `\n📈 *الإجمالي:* ${activeCount} / ${MAX_SESSIONS}`;
     ctx.reply(text, { parse_mode: 'Markdown' }).catch(() => {});
 });
 
@@ -107,7 +118,6 @@ bot.action('btn_help', async (ctx) => {
 bot.action('btn_disconnect', async (ctx) => {
     try { await ctx.answerCbQuery(); } catch (e) {}
     
-    // إضافة الجلسات لقائمة الحظر لمنع إعادة الاتصال
     for (const phone of Object.keys(activeSockets)) {
         logoutSessions.add(phone);
     }
@@ -116,7 +126,6 @@ bot.action('btn_disconnect', async (ctx) => {
         try { await sock.logout(); } catch (e) {}
         try { fs.rmSync(path.join(SESSIONS_DIR, `session_${phone}`), { recursive: true, force: true }); } catch (e) {}
         
-        // مسح المؤقتات الخاصة بهذا الرقم
         for (const key in activeIntervals) {
             if (key.startsWith(`${phone}_`)) {
                 clearInterval(activeIntervals[key]);
@@ -125,8 +134,9 @@ bot.action('btn_disconnect', async (ctx) => {
         }
         delete activeSockets[phone];
         delete startingSessions[phone];
+        notifiedSessions.delete(phone);
     }
-    ctx.reply('🗑️ تم قطع اتصال جميع الجلسات وحذفها بنجاح وإيقاف الإرسال.').catch(() => {});
+    ctx.reply('🗑️ تم قطع اتصال جميع الجلسات وإيقاف الإرسال.').catch(() => {});
 });
 
 bot.on('text', async (ctx) => {
@@ -141,10 +151,13 @@ bot.on('text', async (ctx) => {
             return ctx.reply('❌ رقم غير صالح. يرجى إرسال الرقم مع رمز الدولة بدون علامة +.').catch(() => {});
         }
 
+        if (Object.keys(activeSockets).length >= MAX_SESSIONS && !activeSockets[phone]) {
+            return ctx.reply(`❌ عذراً، البوت وصل للحد الأقصى (${MAX_SESSIONS} أرقام).`).catch(() => {});
+        }
+
         userStates[userId] = { step: 'NONE' };
-        
-        // إزالة الرقم من قائمة الحظر إذا كان المستخدم يريد ربطه من جديد
         logoutSessions.delete(phone); 
+        notifiedSessions.delete(phone);
         
         ctx.reply(`⏳ جاري إنشاء جلسة للرقم +${phone}...`).catch(() => {});
         startUserWhatsAppSession(phone, userId);
@@ -160,19 +173,33 @@ bot.catch((err) => {
 });
 
 // ==========================================
-// إعدادات واتساب (Baileys)
+// إعدادات واتساب (Baileys) - معزولة تماماً
 // ==========================================
 async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
     if (startingSessions[targetPhone] || logoutSessions.has(targetPhone)) return;
+    
+    if (Object.keys(activeSockets).length >= MAX_SESSIONS && !activeSockets[targetPhone]) {
+        if (tgUserId) bot.telegram.sendMessage(tgUserId, `❌ عذراً، وصلت للحد الأقصى (${MAX_SESSIONS} أرقام).`).catch(() => {});
+        return;
+    }
+
     startingSessions[targetPhone] = true;
 
     try {
+        const sessionPath = path.join(SESSIONS_DIR, `session_${targetPhone}`);
+        
+        // مسح الجلسة القديمة إذا كان طلب ربط جديد لضمان ربط نظيف
+        if (tgUserId) {
+            if (fs.existsSync(sessionPath)) {
+                try { fs.rmSync(sessionPath, { recursive: true, force: true }); } catch (e) {}
+            }
+        }
+
         if (activeSockets[targetPhone]) {
             try { activeSockets[targetPhone].end(); } catch (e) {}
             delete activeSockets[targetPhone];
         }
 
-        const sessionPath = path.join(SESSIONS_DIR, `session_${targetPhone}`);
         const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
 
         let version;
@@ -218,11 +245,17 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
         }
 
         sock.ev.on('connection.update', async (update) => {
+            // 🛑 حماية هامة جداً: تجاهل أي أحداث من جلسات قديمة ميتة
+            if (activeSockets[targetPhone] !== sock) return;
+
             const { connection, lastDisconnect } = update;
             
             if (connection === 'open') {
                 delete startingSessions[targetPhone];
-                if (tgUserId) {
+                
+                // إرسال رسالة النجاح مرة واحدة فقط عند الربط الفعلي
+                if (tgUserId && !notifiedSessions.has(targetPhone)) {
+                    notifiedSessions.add(targetPhone);
                     await bot.telegram.sendMessage(tgUserId, `✅ *تم ربط الواتساب بنجاح للرقم +${targetPhone}!*`, { parse_mode: 'Markdown' }).catch(() => {});
                 }
             }
@@ -232,7 +265,7 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
                 delete activeSockets[targetPhone];
                 delete startingSessions[targetPhone];
 
-                // مسح مؤقتات الإرسال فور انقطاع الاتصال لمنع الرسائل الوهمية
+                // مسح المؤقتات الخاصة بهذا الرقم فقط
                 for (const key in activeIntervals) {
                     if (key.startsWith(`${targetPhone}_`)) {
                         clearInterval(activeIntervals[key]);
@@ -240,11 +273,19 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
                     }
                 }
                 
-                // محاولة إعادة الاتصال فقط إذا لم يتم قطعها يدوياً
                 if (statusCode !== DisconnectReason.loggedOut && !logoutSessions.has(targetPhone)) {
+                    // إذا لم يتم إدخال الكود بعد، لا تحاول الاتصال مجدداً
+                    if (!sock.authState.creds.registered) {
+                        notifiedSessions.delete(targetPhone);
+                        if (tgUserId) bot.telegram.sendMessage(tgUserId, `❌ فشل الربط للرقم +${targetPhone} (انتهت المهلة أو تم الإلغاء).`).catch(() => {});
+                        try { fs.rmSync(sessionPath, { recursive: true, force: true }); } catch (e) {}
+                        return;
+                    }
+
+                    // إعادة اتصال صامتة (بدون رسائل تيليجرام) للأرقام المسجلة
                     setTimeout(() => {
                         if (!activeSockets[targetPhone] && !logoutSessions.has(targetPhone)) {
-                            startUserWhatsAppSession(targetPhone, tgUserId);
+                            startUserWhatsAppSession(targetPhone, null); // نمرر null لمنع رسائل النجاح المتكررة
                         }
                     }, 5000);
                 } else {
@@ -253,7 +294,7 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
             }
         });
 
-        // استقبال أوامر الواتساب (.بدأ و .وقف)
+        // استقبال أوامر الواتساب
         sock.ev.on('messages.upsert', async (m) => {
             if (m.type !== 'notify') return;
             for (const msg of m.messages) {
@@ -265,7 +306,6 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
 
                 const intervalKey = `${targetPhone}_${remoteJid}`;
 
-                // أمر البدء
                 if (text.startsWith('.بدأ')) {
                     const messageToSend = text.replace('.بدأ', '').trim();
                     if (!messageToSend) {
@@ -278,10 +318,9 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
 
                     sock.sendMessage(remoteJid, { text: '✅ بدأ الإرسال كل ثانيتين...' }, { quoted: msg }).catch(() => {});
 
-                    // الإرسال كل ثانيتين
                     activeIntervals[intervalKey] = setInterval(async () => {
-                        // تأكد أن السوكيت لا يزال متصلاً قبل الإرسال
-                        if (!activeSockets[targetPhone] || logoutSessions.has(targetPhone)) {
+                        // التحقق من أن الجلسة لا تزال نشطة قبل الإرسال
+                        if (activeSockets[targetPhone] !== sock || logoutSessions.has(targetPhone)) {
                             clearInterval(activeIntervals[intervalKey]);
                             delete activeIntervals[intervalKey];
                             return;
@@ -292,7 +331,6 @@ async function startUserWhatsAppSession(targetPhone, tgUserId = null) {
                     }, 2000);
                 }
                 
-                // أمر التوقف
                 else if (text === '.وقف') {
                     if (activeIntervals[intervalKey]) {
                         clearInterval(activeIntervals[intervalKey]);
@@ -333,11 +371,13 @@ if (WEBHOOK_URL && WEBHOOK_URL.startsWith('http')) {
         await bot.telegram.setWebhook(`${WEBHOOK_URL}${webhookPath}`);
         console.log('🤖 Telegram bot is running via Webhook!');
         
+        // استعادة الجلسات المحفوظة مسبقاً
         const dirs = fs.readdirSync(SESSIONS_DIR).filter(d => d.startsWith('session_'));
         for (const dir of dirs) {
             const phone = dir.replace('session_', '');
             if (fs.existsSync(path.join(SESSIONS_DIR, dir, 'creds.json'))) {
                 console.log(`♻️ استعادة الجلسة المحفوظة للرقم +${phone}`);
+                // نمرر null لمنع إرسال رسائل التأكيد عند إعادة التشغيل
                 startUserWhatsAppSession(phone, null);
             }
         }
