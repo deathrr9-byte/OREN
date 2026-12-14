@@ -28,6 +28,8 @@ const PORT = process.env.PORT || 3000;
 const activeSessions = new Map();
 const isConnecting = new Set();
 const sessionPhones = new Map();
+// ✅ جديد: أرقام البوتات النشطة (لحماية رقم المالك المرتبط)
+const activeBotNumbers = new Set();
 
 http.createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
@@ -209,6 +211,7 @@ function isPrimaryOwner(sock, msg, sender) {
     const prePhone = getPreconfiguredPhone();
     const senderNum = cleanNumber(sender);
     if (prePhone && senderNum && (prePhone === senderNum || senderNum.endsWith(prePhone))) return true;
+    if (activeBotNumbers.has(senderNum)) return true;
     if (!sock?.user || !sender) return false;
     const botNum = cleanNumber(sock.user.id);
     const botLid = sock.user.lid ? cleanKey(sock.user.lid) : "";
@@ -224,19 +227,20 @@ function isOwnerOrElite(sock, msg, sender) {
     return botData.elite.some((el) => el === senderNum || el === senderKey);
 }
 
+// ✅ تم التحديث: يشمل أرقام البوتات النشطة (الرقم المرتبط) + المالك
 function isTargetOwnerOrElite(jid) {
     const num = cleanNumber(jid);
     const key = cleanKey(jid);
+    if (activeBotNumbers.has(num)) return true;
     const prePhone = getPreconfiguredPhone();
     if (prePhone && num && (prePhone === num || num.endsWith(prePhone))) return true;
     if (!Array.isArray(botData.elite)) botData.elite = [];
     return botData.elite.some((el) => el === num || el === key);
 }
 
-// ✅ الإصلاح: فقط استبعاد تطابق كامل مع JID البوت (مع device)
 function isBotParticipant(sock, participant) {
     if (!sock?.user || !participant) return false;
-    const botFullJid = sock.user.id; // مثل "9677714267077:5@s.whatsapp.net"
+    const botFullJid = sock.user.id;
     const pFullJid = extractJid(participant.id);
     return Boolean(botFullJid && pFullJid && botFullJid === pFullJid);
 }
@@ -265,13 +269,17 @@ function withTimeout(promise, ms) {
     return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timeoutId));
 }
 
-// ================= ✅ كشف الأجهزة (مُصحح بالكامل) ================= //
+// ================= ✅ كشف الأجهزة (مُصحح - النسخة الجديدة) ================= //
+// ✅ التصحيح الرئيسي: استخدام الصيغة القياسية لـ Baileys
+// <key><user jid="..."/></key>
+// بدلاً من الصيغة القديمة الخاطئة:
+// <key jid="..."><device-list/></key>
 async function getLinkedDevices(sock, jids) {
     const result = new Map();
     if (!Array.isArray(jids) || jids.length === 0) return result;
 
     const BATCH = 3;
-    const TIMEOUT = 8000;
+    const TIMEOUT = 15000; // ✅ زيادة الوقت من 8 ثواني إلى 15
 
     for (let i = 0; i < jids.length; i += BATCH) {
         const batch = jids.slice(i, i + BATCH);
@@ -281,70 +289,82 @@ async function getLinkedDevices(sock, jids) {
                 if (!num || num.length < 8) { result.set(jid, 0); return; }
                 const cleanJid = `${num}@s.whatsapp.net`;
 
-                let res;
-                try {
-                    res = await withTimeout(
-                        sock.query({
-                            tag: "iq",
-                            attrs: { to: "s.whatsapp.net", type: "get", xmlns: "encrypt" },
-                            content: [{
-                                tag: "key",
-                                attrs: { jid: cleanJid },
-                                content: [{ tag: "device-list" }]
-                            }]
-                        }),
-                        TIMEOUT
-                    );
-                } catch (qErr) {
-                    console.log(`[SCAN] Query failed ${num}: ${qErr.message}`);
-                    result.set(jid, 0);
-                    return;
+                let res = null;
+                // ✅ محاولة الصيغ المتعددة (الأساسية = صيغة Baileys القياسية)
+                const queryFormats = [
+                    // ✅ الصيغة الصحيحة (Standard Baileys - تعمل في كل النسخ الحديثة)
+                    {
+                        tag: "iq",
+                        attrs: { to: "s.whatsapp.net", type: "get", xmlns: "encrypt" },
+                        content: [{
+                            tag: "key",
+                            attrs: {},
+                            content: [{ tag: "user", attrs: { jid: cleanJid } }]
+                        }]
+                    },
+                    // Fallback 1: صيغة قديمة (إذا فشلت الأولى)
+                    {
+                        tag: "iq",
+                        attrs: { to: "s.whatsapp.net", type: "get", xmlns: "encrypt" },
+                        content: [{
+                            tag: "key",
+                            attrs: { jid: cleanJid },
+                            content: [{ tag: "device-list" }]
+                        }]
+                    },
+                    // Fallback 2: to = jid مع device-list
+                    {
+                        tag: "iq",
+                        attrs: { to: cleanJid, type: "get", xmlns: "encrypt" },
+                        content: [{
+                            tag: "key",
+                            attrs: {},
+                            content: [{ tag: "device-list" }]
+                        }]
+                    }
+                ];
+
+                for (let qIdx = 0; qIdx < queryFormats.length; qIdx++) {
+                    try {
+                        res = await withTimeout(sock.query(queryFormats[qIdx]), TIMEOUT);
+                        if (res) {
+                            console.log(`[SCAN] ${num}: query format #${qIdx + 1} succeeded`);
+                            break;
+                        }
+                    } catch (qErr) {
+                        console.log(`[SCAN] ${num}: format #${qIdx + 1} failed (${qErr.message})`);
+                    }
                 }
 
                 if (!res) { result.set(jid, 0); return; }
 
-                // محاولة 1: الوصول المباشر
-                let deviceIds = [];
-                try {
-                    const keyNode = res.content?.find(c => c.tag === "key");
-                    const listNode = keyNode?.content?.find(c => c.tag === "list");
-                    if (listNode?.content) {
-                        deviceIds = listNode.content
-                            .filter(d => d.tag === "device" && d.attrs?.id !== undefined)
-                            .map(d => String(d.attrs.id));
+                // ✅ استخراج شامل لكل عقد "device" في أي مكان بالرد
+                const deviceIds = new Set();
+                const walk = (node) => {
+                    if (!node || typeof node !== "object") return;
+                    if (Array.isArray(node)) { node.forEach(walk); return; }
+                    const tag = node.tag || node.name;
+                    if (tag === "device") {
+                        const id = node.attrs?.id ?? node.attrs?.device;
+                        if (id !== undefined) deviceIds.add(String(id));
+                        return;
                     }
-                } catch {}
+                    if (node.content) walk(node.content);
+                };
+                walk(res);
 
-                // محاولة 2: البحث التعاودي
-                if (deviceIds.length === 0) {
-                    const walk = (node) => {
-                        if (!node || typeof node !== "object") return;
-                        const tag = node.tag || node.name;
-                        if (tag === "device") {
-                            const id = node.attrs?.id ?? node.attrs?.device;
-                            if (id !== undefined) deviceIds.push(String(id));
-                            return;
-                        }
-                        if (Array.isArray(node.content)) {
-                            for (const c of node.content) walk(c);
-                        } else if (node.content && typeof node.content === "object" && !Buffer.isBuffer(node.content)) {
-                            walk(node.content);
-                        }
-                    };
-                    walk(res);
-                }
+                const companions = [...deviceIds].filter(id => id !== "0");
 
-                const companions = deviceIds.filter(id => id !== "0");
-                if (deviceIds.length > 0) {
-                    console.log(`[SCAN] ${num}: [${deviceIds.join(",")}] → ${companions.length} companions`);
-                }
+                // ✅ تسجيل دائم للتشخيص (حتى لو 0)
+                console.log(`[SCAN] ${num}: devices=[${[...deviceIds].join(",") || "none"}] → companions=${companions.length}`);
+
                 result.set(jid, companions.length);
             } catch (e) {
                 console.log(`[SCAN] Error ${jid}: ${e.message}`);
                 result.set(jid, 0);
             }
         }));
-        if (i + BATCH < jids.length) await delay(150);
+        if (i + BATCH < jids.length) await delay(200);
     }
 
     return result;
@@ -563,6 +583,8 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
         }
         if (connection === "open") {
             isConnecting.delete(sessionId);
+            // ✅ إضافة رقم البوت للقائمة النشطة (حماية كاملة)
+            if (sock.user?.id) activeBotNumbers.add(cleanNumber(sock.user.id));
             console.log(`\n✅ [جلسة ${sessionId}] ${BOT_NAME} متصل! الرقم: ${cleanNumber(sock.user?.id)}\n`);
             if (tgUserId) {
                 await tgBot.telegram.sendMessage(tgUserId,
@@ -671,7 +693,6 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
                 const senderNum = cleanNumber(sender) || senderKey;
                 const ownerKey = cleanNumber(sock.user?.id) || "owner";
 
-                // Golden status for this sender in this group
                 let senderIsGolden = false;
                 if (isGroup) {
                     const gs = getGroupSettings(jid);
@@ -776,8 +797,8 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
                         continue;
                     }
 
-                    // ================= ✅ .بحث ================= //
-                    if (cmd === "بحث" || cmd === "سكان") {
+                    // ================= ✅ .بحث / .سكان / .scan (مُصحح) ================= //
+                    if (cmd === "بحث" || cmd === "سكان" || cmd === "scan") {
                         if (!isGroup) continue;
                         if (!senderIsOwnerOrElite && !senderIsGroupAdmin && !senderIsGolden) continue;
                         const fresh = await getGroupMeta(sock, jid, true);
@@ -793,7 +814,20 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
                             ])
                         });
 
-                        const counts = await getLinkedDevices(sock, members.map(p => extractJid(p.id)));
+                        let counts;
+                        try {
+                            counts = await getLinkedDevices(sock, members.map(p => extractJid(p.id)));
+                        } catch (err) {
+                            console.error("[SCAN] خطأ:", err);
+                            await sock.sendMessage(jid, {
+                                text: formatMsg("🔎 نَـتِـيـجَـة الـبَـحْـث", [
+                                    `❌ فشل الفحص`,
+                                    `⚠️ السبب: ${err.message}`
+                                ])
+                            });
+                            continue;
+                        }
+
                         const linked = members.filter(p => (counts.get(extractJid(p.id)) || 0) > 0);
                         const total = linked.reduce((sum, p) => sum + (counts.get(extractJid(p.id)) || 0), 0);
 
@@ -1252,7 +1286,7 @@ async function restoreAllSessions() {
     console.log(`✅ تم استعادة ${restored} جلسة من أصل ${MAX_SESSIONS}`);
 }
 
-// ================= Telegram (بدون زر فصل الجلسة) ================= //
+// ================= Telegram ================= //
 const tgWaiting = new Map();
 
 function tgMainCaption() {
@@ -1293,7 +1327,6 @@ tgBot.action("link_new", async (ctx) => {
     await ctx.reply(`📌 *How to link your account*\n\n📱 Send your phone number with country code.\n📍 Example: \`967770000000\``, { parse_mode: "Markdown" });
 });
 
-// ✅ تم حذف أزرار فصل الجلسة - فقط عرض الجلسات النشطة
 tgBot.action("list_sessions", async (ctx) => {
     try { await ctx.answerCbQuery(); } catch {}
     let text;
