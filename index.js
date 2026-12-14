@@ -14,23 +14,37 @@ const http = require("http");
 process.on("uncaughtException", (e) => console.error("[uncaught]", e?.message || e));
 process.on("unhandledRejection", (e) => console.error("[unhandled]", e?.message || e));
 
-// ================= هوية البوت ================= //
+// ================= إعدادات عامة ================= //
 const BOT_NAME = "『 𝑨.𝑳.𝑺 🔱 𝑷𝑹𝑶𝑻𝑬𝑪𝑻 』";
 const LINE = "❐═━━━═╊⊰🔱⊱╉═━━━═❐";
 const SUB_LINE = "⊱╉═━━━═";
 const FOOTER = "«🔱 𝑨.𝑳.𝑺 𝑷𝑹𝑶𝑻𝑬𝑪𝑻»";
 
+const TG_TOKEN = process.env.TG_TOKEN || "9149860611:AAFwLMw-zrwmYFsfI3bYqaIUfNT64pSvk4g";
+const MAX_SESSIONS = 10;
+const DATA_FILE = "./oren_data.json";
+const tgBot = new Telegraf(TG_TOKEN);
+
+// ============================================================
+// 1) سيرفر HTTP أولاً — ليكتشف Render المنفذ فوراً
+// ============================================================
+const PORT = process.env.PORT || 3000;
+const activeSessions = new Map();
+const isConnecting = new Set();
+const sessionPhones = new Map();
+
+http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end(`AL-S PROTECT BOT running | Sessions: ${activeSessions.size}/${MAX_SESSIONS}`);
+}).listen(PORT, "0.0.0.0", () => {
+    console.log(`🌐 HTTP server running on port ${PORT}`);
+});
+
+// ================= دالة تنسيق الرسائل ================= //
 function formatMsg(title, detailsArray) {
     const lines = Array.isArray(detailsArray) ? detailsArray.join("\n") : detailsArray;
     return `«${BOT_NAME}\n${LINE}\n『 ${title} 』\n${LINE}\n${lines}\n${LINE}\n${FOOTER}»`;
 }
-
-// ================= إعدادات ================= //
-const TG_TOKEN = process.env.TG_TOKEN || "9149860611:AAFwLMw-zrwmYFsfI3bYqaIUfNT64pSvk4g";
-const TG_ADMIN_ID = parseInt(process.env.TG_ADMIN_ID || "8817940432");
-const MAX_SESSIONS = 10;
-const DATA_FILE = "./oren_data.json";
-const tgBot = new Telegraf(TG_TOKEN);
 
 // ================= الصور ================= //
 function findImagePath(name) {
@@ -497,11 +511,7 @@ async function handleLogSelection(sock, chatJid, ownerKey, raw) {
     return true;
 }
 
-// ================= إدارة الجلسات ================= //
-const activeSessions = new Map();
-const isConnecting = new Set();
-const sessionPhones = new Map();
-
+// ================= إرسال القوائم مع الصور ================= //
 async function sendMenuWithImage(sock, jid, menuKey) {
     const text = MENUS[menuKey];
     const img = IMG[menuKey];
@@ -513,6 +523,7 @@ async function sendMenuWithImage(sock, jid, menuKey) {
     return sock.sendMessage(jid, { text });
 }
 
+// ================= إدارة جلسات واتساب ================= //
 async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
     if (isConnecting.has(sessionId)) { console.log(`⏳ جلسة ${sessionId} قيد الاتصال`); return; }
     if (activeSessions.has(sessionId)) { console.log(`✅ جلسة ${sessionId} نشطة`); return; }
@@ -610,6 +621,7 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
                 else if (action === "demote") addGroupLog(id, `تنزيل لعضو: ${p}${act ? ` (بواسطة ${act})` : ""}`, gTitle);
             }
 
+            // حماية الإشراف التلقائية
             if ((action === "promote" || action === "demote") && author && meta && isBotAdmin(sock, meta)) {
                 const botNum = cleanNumber(sock.user?.id);
                 const authorNum = cleanNumber(author);
@@ -859,6 +871,7 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
                         continue;
                     }
 
+                    // أوامر الذهبي
                     if (cmd === "ذهبي الغاء" || cmd.startsWith("ذهبي الغاء ")) {
                         if (!isGroup) continue;
                         if (!senderIsPrimaryOwner) continue;
@@ -1200,7 +1213,7 @@ async function restoreAllSessions() {
 }
 
 // ============================================================
-// ================= تيليجرام: قائمة احترافية ================= //
+// تيليجرام: قائمة احترافية مثل الصورة
 // ============================================================
 const tgWaiting = new Map();
 
@@ -1354,23 +1367,13 @@ tgBot.on("text", async (ctx) => {
 
 tgBot.catch((err) => { console.error("[TG]", err?.message || err); });
 
-// ================= سيرفر HTTP لإرضاء Render ================= //
-const PORT = process.env.PORT || 3000;
-http.createServer((req, res) => {
-    res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-    res.end(`AL-S PROTECT BOT is running\nSessions: ${activeSessions.size}/${MAX_SESSIONS}`);
-}).listen(PORT, "0.0.0.0", () => {
-    console.log(`🌐 HTTP server running on port ${PORT}`);
-});
-
 // ================= التشغيل ================= //
 (async () => {
     console.log(`🚀 تشغيل ${BOT_NAME}...`);
-    try {
-        await tgBot.launch({ dropPendingUpdates: true });
-        console.log("🤖 Telegram bot online");
-    } catch (e) {
-        console.error("❌ TG launch failed:", e.message || e);
-    }
-    await restoreAllSessions();
+    // تشغيل تيليجرام بدون await (لا نريده أن يحجب الاتصال)
+    tgBot.launch({ dropPendingUpdates: true })
+        .then(() => console.log("🤖 Telegram bot online"))
+        .catch((e) => console.error("❌ TG launch failed:", e.message || e));
+    // استعادة الجلسات (غير محجوب أيضاً)
+    restoreAllSessions().catch((e) => console.error("restoreSessions:", e));
 })();
