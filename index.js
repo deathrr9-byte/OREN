@@ -23,7 +23,7 @@ const MAX_SESSIONS = 10;
 const DATA_FILE = "./oren_data.json";
 const tgBot = new Telegraf(TG_TOKEN);
 
-// ================= HTTP server (Render) ================= //
+// ================= HTTP server ================= //
 const PORT = process.env.PORT || 3000;
 const activeSessions = new Map();
 const isConnecting = new Set();
@@ -66,7 +66,6 @@ const MENUS = {
     public: `«${BOT_NAME}\n${LINE}\n『 📜 أوامـر عـام 』\n╭┈⊰ 🔱 ⊱┈╮\n┇ .بنعال\n┇ .طرد\n┇ .إنذار\n┇ .رحمه 1\n┇ .سحب\n┇ .رفع\n┇ .قفل\n┇ .فتح\n┇ .قبول 2\n┇ .قبول الكل\n╰┈⊰ 🔱 ⊱┈╯\n${LINE}\n> ${FOOTER}»`
 };
 
-// ================= DB ================= //
 function loadData() {
     try {
         if (!fs.existsSync(DATA_FILE)) {
@@ -225,7 +224,6 @@ function isOwnerOrElite(sock, msg, sender) {
     return botData.elite.some((el) => el === senderNum || el === senderKey);
 }
 
-// ✅ جديد: فحص مبني على الـ JID وحده (بدون msg)
 function isTargetOwnerOrElite(jid) {
     const num = cleanNumber(jid);
     const key = cleanKey(jid);
@@ -235,17 +233,12 @@ function isTargetOwnerOrElite(jid) {
     return botData.elite.some((el) => el === num || el === key);
 }
 
-// ✅ جديد: تحديد إذا كان المشارك هو البوت نفسه (بمقارنة أرقام صحيحة)
+// ✅ الإصلاح: فقط استبعاد تطابق كامل مع JID البوت (مع device)
 function isBotParticipant(sock, participant) {
     if (!sock?.user || !participant) return false;
-    const botNum = cleanNumber(sock.user.id);
-    const botLid = sock.user.lid ? cleanKey(sock.user.lid) : null;
-    const pNum = cleanNumber(participant.id);
-    const pLid = participant.lid ? cleanKey(participant.lid) : null;
-    if (botNum && pNum && botNum === pNum) return true;
-    if (botLid && pLid && botLid === pLid) return true;
-    if (botLid && pNum && botLid === pNum) return true;
-    return false;
+    const botFullJid = sock.user.id; // مثل "9677714267077:5@s.whatsapp.net"
+    const pFullJid = extractJid(participant.id);
+    return Boolean(botFullJid && pFullJid && botFullJid === pFullJid);
 }
 
 function resolveTarget(ctx, raw, meta) {
@@ -264,7 +257,6 @@ function extractInvite(text) {
     return m ? m[1] : null;
 }
 
-// ================= Timeout helper ================= //
 function withTimeout(promise, ms) {
     let timeoutId;
     const timeoutPromise = new Promise((_, reject) => {
@@ -273,91 +265,88 @@ function withTimeout(promise, ms) {
     return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timeoutId));
 }
 
-// ================= ✨ كشف الأجهزة المرتبطة (الإصلاح الجديد) ================= //
+// ================= ✅ كشف الأجهزة (مُصحح بالكامل) ================= //
 async function getLinkedDevices(sock, jids) {
     const result = new Map();
     if (!Array.isArray(jids) || jids.length === 0) return result;
 
-    const CONCURRENCY = 20;
-    const TIMEOUT = 3000;
+    const BATCH = 3;
+    const TIMEOUT = 8000;
 
-    // Recursive walk to find all <device> nodes anywhere in the response
-    function walkDevices(node, devices) {
-        if (!node) return;
-        const tag = node.tag || node.name;
-        if (tag === "device") {
-            devices.push(node);
-            return;
-        }
-        const children = node.content || node.children;
-        if (Array.isArray(children)) {
-            for (const c of children) walkDevices(c, devices);
-        }
+    for (let i = 0; i < jids.length; i += BATCH) {
+        const batch = jids.slice(i, i + BATCH);
+        await Promise.all(batch.map(async (jid) => {
+            try {
+                const num = extractJid(jid).split("@")[0].split(":")[0].replace(/[^0-9]/g, "");
+                if (!num || num.length < 8) { result.set(jid, 0); return; }
+                const cleanJid = `${num}@s.whatsapp.net`;
+
+                let res;
+                try {
+                    res = await withTimeout(
+                        sock.query({
+                            tag: "iq",
+                            attrs: { to: "s.whatsapp.net", type: "get", xmlns: "encrypt" },
+                            content: [{
+                                tag: "key",
+                                attrs: { jid: cleanJid },
+                                content: [{ tag: "device-list" }]
+                            }]
+                        }),
+                        TIMEOUT
+                    );
+                } catch (qErr) {
+                    console.log(`[SCAN] Query failed ${num}: ${qErr.message}`);
+                    result.set(jid, 0);
+                    return;
+                }
+
+                if (!res) { result.set(jid, 0); return; }
+
+                // محاولة 1: الوصول المباشر
+                let deviceIds = [];
+                try {
+                    const keyNode = res.content?.find(c => c.tag === "key");
+                    const listNode = keyNode?.content?.find(c => c.tag === "list");
+                    if (listNode?.content) {
+                        deviceIds = listNode.content
+                            .filter(d => d.tag === "device" && d.attrs?.id !== undefined)
+                            .map(d => String(d.attrs.id));
+                    }
+                } catch {}
+
+                // محاولة 2: البحث التعاودي
+                if (deviceIds.length === 0) {
+                    const walk = (node) => {
+                        if (!node || typeof node !== "object") return;
+                        const tag = node.tag || node.name;
+                        if (tag === "device") {
+                            const id = node.attrs?.id ?? node.attrs?.device;
+                            if (id !== undefined) deviceIds.push(String(id));
+                            return;
+                        }
+                        if (Array.isArray(node.content)) {
+                            for (const c of node.content) walk(c);
+                        } else if (node.content && typeof node.content === "object" && !Buffer.isBuffer(node.content)) {
+                            walk(node.content);
+                        }
+                    };
+                    walk(res);
+                }
+
+                const companions = deviceIds.filter(id => id !== "0");
+                if (deviceIds.length > 0) {
+                    console.log(`[SCAN] ${num}: [${deviceIds.join(",")}] → ${companions.length} companions`);
+                }
+                result.set(jid, companions.length);
+            } catch (e) {
+                console.log(`[SCAN] Error ${jid}: ${e.message}`);
+                result.set(jid, 0);
+            }
+        }));
+        if (i + BATCH < jids.length) await delay(150);
     }
 
-    async function queryOne(jid) {
-        try {
-            const num = extractJid(jid).split("@")[0].split(":")[0];
-            if (!num) return { count: 0, error: true };
-            const cleanJid = `${num}@s.whatsapp.net`;
-
-            const res = await withTimeout(
-                sock.query({
-                    tag: "iq",
-                    attrs: { to: "s.whatsapp.net", type: "get", xmlns: "encrypt" },
-                    content: [{
-                        tag: "key",
-                        attrs: { jid: cleanJid },
-                        content: [{ tag: "device-list" }]
-                    }]
-                }),
-                TIMEOUT
-            );
-
-            if (!res) return { count: 0, error: false };
-
-            const devices = [];
-            walkDevices(res, devices);
-
-            // Companion devices = devices with id != "0"
-            const companions = devices.filter((d) => {
-                const id = d.attrs?.id ?? d.attrs?.device;
-                return id !== undefined && String(id) !== "0";
-            });
-
-            return { count: companions.length, error: false };
-        } catch (e) {
-            return { count: 0, error: true };
-        }
-    }
-
-    // Worker pool
-    const queue = [...jids];
-    let firstSuccess = false;
-    let consecutiveErrors = 0;
-
-    const worker = async () => {
-        while (queue.length > 0) {
-            if (!firstSuccess && consecutiveErrors >= 5) {
-                // Circuit breaker: all attempts failing, bail out
-                queue.length = 0;
-                break;
-            }
-            const jid = queue.shift();
-            if (!jid) continue;
-            const { count, error } = await queryOne(jid);
-            if (!error) {
-                firstSuccess = true;
-                consecutiveErrors = 0;
-            } else {
-                consecutiveErrors++;
-            }
-            result.set(jid, count);
-            if (count > 0) console.log(`[SCAN] ${cleanNumber(jid)} → ${count} linked`);
-        }
-    };
-
-    await Promise.all(Array(Math.min(CONCURRENCY, jids.length)).fill(null).map(() => worker()));
     return result;
 }
 
@@ -379,10 +368,6 @@ async function handleNewParticipants(sock, groupId, rawList) {
             const mKey = meta ? getUnifiedKey(meta, jid) : cleanKey(jid);
             const mNum = cleanNumber(jid) || mKey;
 
-            // ✅ استبعاد البوت بشكل صحيح
-            const fakeParticipant = { id: jid, lid: raw?.lid };
-            if (isBotParticipant(sock, fakeParticipant)) continue;
-
             const lock = `${groupId}:${mKey}`;
             if (Date.now() - (recentJoinLocks.get(lock) || 0) < 8000) continue;
             recentJoinLocks.set(lock, Date.now());
@@ -390,7 +375,7 @@ async function handleNewParticipants(sock, groupId, rawList) {
             addGroupLog(groupId, `انضمام عضو جديد: ${mNum}`, gTitle);
             const actJid = getActionableJid(meta, jid);
 
-            if (settings.autoKickLinked && meta && isBotAdmin(sock, meta) && !isMemberAdmin(meta, jid)) {
+            if (settings.autoKickLinked && meta && isBotAdmin(sock, meta) && !isMemberAdmin(meta, jid) && !isTargetOwnerOrElite(jid)) {
                 try {
                     const counts = await getLinkedDevices(sock, [jid]);
                     const linkedCount = counts.get(jid) || 0;
@@ -686,13 +671,20 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
                 const senderNum = cleanNumber(sender) || senderKey;
                 const ownerKey = cleanNumber(sock.user?.id) || "owner";
 
+                // Golden status for this sender in this group
+                let senderIsGolden = false;
+                if (isGroup) {
+                    const gs = getGroupSettings(jid);
+                    senderIsGolden = (gs.goldenAdmins || []).includes(senderKey);
+                }
+
                 if (!isGroup && senderIsPrimaryOwner && !text.startsWith(".")) {
                     if (await handleLogSelection(sock, jid, ownerKey, text)) continue;
                 }
 
                 if (isGroup) {
                     const settings = getGroupSettings(jid);
-                    if (!senderIsOwnerOrElite && settings.muted.includes(senderKey)) {
+                    if (!senderIsOwnerOrElite && !senderIsGolden && settings.muted.includes(senderKey)) {
                         if (meta && isBotAdmin(sock, meta)) {
                             await sock.sendMessage(jid, { delete: msg.key }).catch(() => {});
                             addGroupLog(jid, `حذف رسالة عضو مكتوم: ${senderNum}`, meta.subject);
@@ -703,13 +695,13 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
 
                 if (text.startsWith(".")) {
                     const cmd = normalizeCommandText(text);
-                    if (botData.ownerMode && !senderIsOwnerOrElite) return;
-                    const isAuthorized = senderIsOwnerOrElite || (isGroup && isMemberAdmin(meta, sender));
+                    if (botData.ownerMode && !senderIsOwnerOrElite && !senderIsGolden) return;
+                    const isAuthorized = senderIsOwnerOrElite || senderIsGolden || (isGroup && isMemberAdmin(meta, sender));
                     if (!isAuthorized) return;
 
                     if (cmd === "اوامر" || cmd === "الاوامر") { await sendMenuWithImage(sock, jid, "main"); continue; }
                     if (cmd === "اوامر الحمايه" || cmd === "اوامر حمايه" || cmd === "اوامرالحمايه") {
-                        if (!senderIsOwnerOrElite) continue;
+                        if (!senderIsOwnerOrElite && !senderIsGolden) continue;
                         await sendMenuWithImage(sock, jid, "protection"); continue;
                     }
                     if (cmd === "اوامر المالك" || cmd === "اوامر مالك" || cmd === "اوامرالمالك") {
@@ -717,7 +709,7 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
                         await sendMenuWithImage(sock, jid, "owner"); continue;
                     }
                     if (cmd === "اوامر الكتم" || cmd === "اوامر كتم" || cmd === "اوامرالكتم" || cmd === "الكتم") {
-                        if (!senderIsOwnerOrElite) continue;
+                        if (!senderIsOwnerOrElite && !senderIsGolden) continue;
                         await sendMenuWithImage(sock, jid, "mute"); continue;
                     }
                     if (cmd === "اوامر عام" || cmd === "اوامر العام" || cmd === "عام" || cmd === "اوامرعام") {
@@ -775,7 +767,7 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
                     }
 
                     if (cmd === "حمايه تشغيل") {
-                        if (!senderIsOwnerOrElite) continue;
+                        if (!senderIsOwnerOrElite && !senderIsGolden) continue;
                         if (!isGroup) continue;
                         const s = getGroupSettings(jid);
                         s.protection = true; saveData();
@@ -784,14 +776,14 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
                         continue;
                     }
 
-                    // ================= ✅ .بحث (الإصلاح) ================= //
+                    // ================= ✅ .بحث ================= //
                     if (cmd === "بحث" || cmd === "سكان") {
                         if (!isGroup) continue;
-                        if (!senderIsOwnerOrElite && !senderIsGroupAdmin) continue;
+                        if (!senderIsOwnerOrElite && !senderIsGroupAdmin && !senderIsGolden) continue;
                         const fresh = await getGroupMeta(sock, jid, true);
                         if (!fresh) continue;
 
-                        // ✅ استبعاد البوت بشكل صحيح
+                        // ✅ استبعاد البوت فقط (تطابق كامل)
                         const members = fresh.participants.filter(p => !isBotParticipant(sock, p));
 
                         await sock.sendMessage(jid, {
@@ -805,7 +797,7 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
                         const linked = members.filter(p => (counts.get(extractJid(p.id)) || 0) > 0);
                         const total = linked.reduce((sum, p) => sum + (counts.get(extractJid(p.id)) || 0), 0);
 
-                        console.log(`[SCAN] Total members: ${members.length}, Linked: ${linked.length}, Devices: ${total}`);
+                        console.log(`[SCAN] Members: ${members.length}, Linked: ${linked.length}, Devices: ${total}`);
 
                         if (linked.length === 0) {
                             await sock.sendMessage(jid, {
@@ -836,11 +828,8 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
                                 const isAdm = p.admin === "admin" || p.admin === "superadmin";
                                 return `*${i + n + 1}* - @${pNum} • 🔌 ${counts.get(extractJid(p.id))}${isAdm ? " 👑" : ""}`;
                             });
-                            const title = i === 0
-                                ? "🔎 نَـتِـيـجَـة الـبَـحْـث"
-                                : "🔌 الأَعْـضَـاء (تَـكْـمِـلَـة)";
+                            const title = i === 0 ? "🔎 نَـتِـيـجَـة الـبَـحْـث" : "🔌 الأَعْـضَـاء (تَـكْـمِـلَـة)";
                             const body = i === 0 ? [...summary, LINE, ...lines] : lines;
-
                             await sock.sendMessage(jid, {
                                 text: formatMsg(title, body),
                                 mentions: part.map(p => getActionableJid(fresh, p.id))
@@ -849,7 +838,7 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
                         continue;
                     }
 
-                    // ================= ✅ .بحث_طرد (الإصلاح) ================= //
+                    // ================= ✅ .بحث_طرد ================= //
                     if (cmd === "بحث_طرد" || cmd === "بحث طرد") {
                         if (!isGroup) continue;
                         if (!senderIsOwnerOrElite) continue;
@@ -863,11 +852,12 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
                         const s = getGroupSettings(jid);
                         s.autoKickLinked = true; saveData();
 
-                        // ✅ استبعاد البوت + المشرفين + المالك/النخبة
                         const candidates = fresh.participants.filter(p => {
                             if (isBotParticipant(sock, p)) return false;
                             if (isMemberAdmin(fresh, p.id)) return false;
                             if (isTargetOwnerOrElite(p.id)) return false;
+                            const pKey = getUnifiedKey(fresh, p.id);
+                            if ((s.goldenAdmins || []).includes(pKey)) return false;
                             return true;
                         });
 
@@ -879,8 +869,6 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
                         });
 
                         const counts = await getLinkedDevices(sock, candidates.map(p => extractJid(p.id)));
-
-                        // ✅ فلترة صحيحة: count > 0 فقط
                         const toKick = candidates.filter(p => (counts.get(extractJid(p.id)) || 0) > 0);
 
                         console.log(`[KICK-SCAN] Candidates: ${candidates.length}, To kick: ${toKick.length}`);
@@ -979,7 +967,7 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
                     }
 
                     if (cmd === "كتم" || cmd.startsWith("كتم ")) {
-                        if (!senderIsOwnerOrElite) continue;
+                        if (!senderIsOwnerOrElite && !senderIsGolden) continue;
                         if (!isGroup) continue;
                         const fresh = await getGroupMeta(sock, jid, true);
                         const s = getGroupSettings(jid);
@@ -994,7 +982,7 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
                         continue;
                     }
                     if (cmd === "يكفي" || cmd.startsWith("يكفي ")) {
-                        if (!senderIsOwnerOrElite) continue;
+                        if (!senderIsOwnerOrElite && !senderIsGolden) continue;
                         if (!isGroup) continue;
                         const fresh = await getGroupMeta(sock, jid, true);
                         const s = getGroupSettings(jid);
@@ -1022,7 +1010,7 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
                     if (isKick || isWarn || isMercy || isDemote || isPromote || isClose || isOpen || isApproveAll || isApproveCount) {
                         if (!isGroup) continue;
                         const fresh = await getGroupMeta(sock, jid, true);
-                        if (!fresh || (!isMemberAdmin(fresh, sender) && !senderIsOwnerOrElite)) continue;
+                        if (!fresh || (!isMemberAdmin(fresh, sender) && !senderIsOwnerOrElite && !senderIsGolden)) continue;
                         const s = getGroupSettings(jid);
                         const botHasAdmin = isBotAdmin(sock, fresh);
 
@@ -1169,9 +1157,10 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
                     }
                 }
 
+                // ================= Protection ================= //
                 if (!isGroup) continue;
                 const s = getGroupSettings(jid);
-                if (!s.protection || senderIsOwnerOrElite) continue;
+                if (!s.protection || senderIsOwnerOrElite || senderIsGolden) continue;
 
                 const c = msg.message.ephemeralMessage?.message || msg.message.viewOnceMessage?.message || msg.message.viewOnceMessageV2?.message || msg.message;
                 const isContact = Boolean(c.contactMessage || c.contactsArrayMessage);
@@ -1181,7 +1170,10 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
                 if (!isContact && !isLink && !isSticker) continue;
 
                 const fresh = await getGroupMeta(sock, jid, true);
-                if (!fresh || !isBotAdmin(sock, fresh) || isMemberAdmin(fresh, sender)) continue;
+                if (!fresh || !isBotAdmin(sock, fresh)) continue;
+                if (isMemberAdmin(fresh, sender)) continue;
+                const senderKeyForProt = getUnifiedKey(fresh, sender);
+                if ((s.goldenAdmins || []).includes(senderKeyForProt)) continue;
                 const actSender = getActionableJid(fresh, sender);
 
                 if (isSticker) {
@@ -1260,7 +1252,7 @@ async function restoreAllSessions() {
     console.log(`✅ تم استعادة ${restored} جلسة من أصل ${MAX_SESSIONS}`);
 }
 
-// ================= Telegram ================= //
+// ================= Telegram (بدون زر فصل الجلسة) ================= //
 const tgWaiting = new Map();
 
 function tgMainCaption() {
@@ -1300,39 +1292,27 @@ tgBot.action("link_new", async (ctx) => {
     tgWaiting.set(ctx.from.id, { step: "phone" });
     await ctx.reply(`📌 *How to link your account*\n\n📱 Send your phone number with country code.\n📍 Example: \`967770000000\``, { parse_mode: "Markdown" });
 });
+
+// ✅ تم حذف أزرار فصل الجلسة - فقط عرض الجلسات النشطة
 tgBot.action("list_sessions", async (ctx) => {
     try { await ctx.answerCbQuery(); } catch {}
     let text;
-    const kbRows = [];
-    if (activeSessions.size === 0) text = `📊 *Bot Status*\n\n🔴 *No active sessions.*\n\n👥 *Active:* 0/${MAX_SESSIONS}`;
-    else {
+    if (activeSessions.size === 0) {
+        text = `📊 *Bot Status*\n\n🔴 *No active sessions.*\n\n👥 *Active:* 0/${MAX_SESSIONS}`;
+    } else {
         const lines = [];
         for (const [id, s] of activeSessions) {
             const num = cleanNumber(s.sock.user?.id || "");
             const status = s.sock.user ? "🟢 Online" : "🟡 Connecting";
             lines.push(`#${id} • +${num} • ${status}`);
-            kbRows.push([Markup.button.callback(`❌ Disconnect #${id}`, `disc_${id}`)]);
         }
         text = `📊 *Bot Status*\n\n${lines.join("\n")}\n\n👥 *Active:* ${activeSessions.size}/${MAX_SESSIONS}`;
     }
-    kbRows.push([Markup.button.callback("🏠 Back to Main Menu", "btn_home")]);
-    const kb = Markup.inlineKeyboard(kbRows);
+    const kb = Markup.inlineKeyboard([[Markup.button.callback("🏠 Back to Main Menu", "btn_home")]]);
     try { await ctx.editMessageCaption(text, { parse_mode: "Markdown", ...kb }); }
     catch { try { await ctx.editMessageText(text, { parse_mode: "Markdown", ...kb }); } catch { await ctx.reply(text, { parse_mode: "Markdown", ...kb }); } }
 });
-tgBot.action(/^disc_(\d+)$/, async (ctx) => {
-    try { await ctx.answerCbQuery(); } catch {}
-    const id = parseInt(ctx.match[1], 10);
-    const sess = activeSessions.get(id);
-    if (!sess) return ctx.answerCbQuery("Session not found", { show_alert: true }).catch(() => {});
-    try {
-        await sess.sock.logout().catch(() => {});
-        await sess.sock.end(undefined).catch(() => {});
-        activeSessions.delete(id); sessionPhones.delete(id);
-        try { fs.rmSync(`./session_${id}`, { recursive: true, force: true }); } catch {}
-        await ctx.reply(`✅ Session #${id} disconnected.`);
-    } catch (e) { await ctx.reply(`❌ Failed: ${e.message}`); }
-});
+
 tgBot.action("tg_help", async (ctx) => {
     try { await ctx.answerCbQuery(); } catch {}
     const helpText = `💡 *${BOT_NAME} Help Guide*\n\n1️⃣ *🔗 Link:* Click it, send your phone number with country code.\n2️⃣ *📊 Status:* View active sessions.\n3️⃣ *WhatsApp:* Use \`.اوامر\` inside groups.\n\n⚠️ *Tips:*\n• Max sessions: ${MAX_SESSIONS}\n• Each needs a unique number`;
@@ -1340,6 +1320,7 @@ tgBot.action("tg_help", async (ctx) => {
     try { await ctx.editMessageCaption(helpText, { parse_mode: "Markdown", ...kb }); }
     catch { try { await ctx.editMessageText(helpText, { parse_mode: "Markdown", ...kb }); } catch { await ctx.reply(helpText, { parse_mode: "Markdown", ...kb }); } }
 });
+
 tgBot.on("text", async (ctx) => {
     const userId = ctx.from.id;
     const text = ctx.message.text.trim();
