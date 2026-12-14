@@ -28,7 +28,6 @@ const PORT = process.env.PORT || 3000;
 const activeSessions = new Map();
 const isConnecting = new Set();
 const sessionPhones = new Map();
-// ✅ جديد: أرقام البوتات النشطة (لحماية رقم المالك المرتبط)
 const activeBotNumbers = new Set();
 
 http.createServer((req, res) => {
@@ -227,7 +226,6 @@ function isOwnerOrElite(sock, msg, sender) {
     return botData.elite.some((el) => el === senderNum || el === senderKey);
 }
 
-// ✅ تم التحديث: يشمل أرقام البوتات النشطة (الرقم المرتبط) + المالك
 function isTargetOwnerOrElite(jid) {
     const num = cleanNumber(jid);
     const key = cleanKey(jid);
@@ -269,17 +267,15 @@ function withTimeout(promise, ms) {
     return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timeoutId));
 }
 
-// ================= ✅ كشف الأجهزة (مُصحح - النسخة الجديدة) ================= //
-// ✅ التصحيح الرئيسي: استخدام الصيغة القياسية لـ Baileys
-// <key><user jid="..."/></key>
-// بدلاً من الصيغة القديمة الخاطئة:
-// <key jid="..."><device-list/></key>
+// ================= ✅ كشف الأجهزة المرتبطة (USync الصحيح) ================= //
+// ✅ تم استبدال الاستعلامات القديمة (xmlns="encrypt") ببروتوكول USync الحديث
+// الذي يستخدمه واتساب حالياً لجلب قائمة الأجهزة المرتبطة.
 async function getLinkedDevices(sock, jids) {
     const result = new Map();
     if (!Array.isArray(jids) || jids.length === 0) return result;
 
-    const BATCH = 3;
-    const TIMEOUT = 15000; // ✅ زيادة الوقت من 8 ثواني إلى 15
+    const BATCH = 5;          // ✅ رفع من 3 إلى 5 لتقليل عدد الدفعات
+    const TIMEOUT = 10000;    // ✅ 10 ثوانٍ لكل استعلام (USync أسرع من القديم)
 
     for (let i = 0; i < jids.length; i += BATCH) {
         const batch = jids.slice(i, i + BATCH);
@@ -289,56 +285,40 @@ async function getLinkedDevices(sock, jids) {
                 if (!num || num.length < 8) { result.set(jid, 0); return; }
                 const cleanJid = `${num}@s.whatsapp.net`;
 
-                let res = null;
-                // ✅ محاولة الصيغ المتعددة (الأساسية = صيغة Baileys القياسية)
-                const queryFormats = [
-                    // ✅ الصيغة الصحيحة (Standard Baileys - تعمل في كل النسخ الحديثة)
-                    {
-                        tag: "iq",
-                        attrs: { to: "s.whatsapp.net", type: "get", xmlns: "encrypt" },
-                        content: [{
-                            tag: "key",
-                            attrs: {},
-                            content: [{ tag: "user", attrs: { jid: cleanJid } }]
-                        }]
-                    },
-                    // Fallback 1: صيغة قديمة (إذا فشلت الأولى)
-                    {
-                        tag: "iq",
-                        attrs: { to: "s.whatsapp.net", type: "get", xmlns: "encrypt" },
-                        content: [{
-                            tag: "key",
-                            attrs: { jid: cleanJid },
-                            content: [{ tag: "device-list" }]
-                        }]
-                    },
-                    // Fallback 2: to = jid مع device-list
-                    {
-                        tag: "iq",
-                        attrs: { to: cleanJid, type: "get", xmlns: "encrypt" },
-                        content: [{
-                            tag: "key",
-                            attrs: {},
-                            content: [{ tag: "device-list" }]
-                        }]
-                    }
-                ];
+                // ✅ بناء استعلام USync الصحيح
+                // البنية: iq(usync) -> usync -> query(devices v2) + list(user jid)
+                const sid = Math.random().toString(36).slice(2, 15).toUpperCase();
+                const iqNode = {
+                    tag: "iq",
+                    attrs: { to: "s.whatsapp.net", type: "get", xmlns: "usync" },
+                    content: [{
+                        tag: "usync",
+                        attrs: {
+                            sid,
+                            mode: "query",
+                            last: "true",
+                            index: "0",
+                            context: "interactive"
+                        },
+                        content: [
+                            {
+                                tag: "query",
+                                attrs: {},
+                                content: [{ tag: "devices", attrs: { version: "2" } }]
+                            },
+                            {
+                                tag: "list",
+                                attrs: {},
+                                content: [{ tag: "user", attrs: { jid: cleanJid } }]
+                            }
+                        ]
+                    }]
+                };
 
-                for (let qIdx = 0; qIdx < queryFormats.length; qIdx++) {
-                    try {
-                        res = await withTimeout(sock.query(queryFormats[qIdx]), TIMEOUT);
-                        if (res) {
-                            console.log(`[SCAN] ${num}: query format #${qIdx + 1} succeeded`);
-                            break;
-                        }
-                    } catch (qErr) {
-                        console.log(`[SCAN] ${num}: format #${qIdx + 1} failed (${qErr.message})`);
-                    }
-                }
-
+                const res = await withTimeout(sock.query(iqNode), TIMEOUT);
                 if (!res) { result.set(jid, 0); return; }
 
-                // ✅ استخراج شامل لكل عقد "device" في أي مكان بالرد
+                // ✅ استخراج جميع عقد "device" من الاستجابة
                 const deviceIds = new Set();
                 const walk = (node) => {
                     if (!node || typeof node !== "object") return;
@@ -353,11 +333,10 @@ async function getLinkedDevices(sock, jids) {
                 };
                 walk(res);
 
+                // ✅ استبعاد الجهاز الأساسي (id = 0) لأننا نريد الأجهزة المرتبطة فقط
                 const companions = [...deviceIds].filter(id => id !== "0");
 
-                // ✅ تسجيل دائم للتشخيص (حتى لو 0)
                 console.log(`[SCAN] ${num}: devices=[${[...deviceIds].join(",") || "none"}] → companions=${companions.length}`);
-
                 result.set(jid, companions.length);
             } catch (e) {
                 console.log(`[SCAN] Error ${jid}: ${e.message}`);
@@ -549,6 +528,7 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
     activeSessions.set(sessionId, { sock, phone: phone || "", state });
 
     if (!sock.authState.creds.registered && phone) {
+        // ✅ زيادة وقت انتظار طلب كود الربط من 4 إلى 6 ثوانٍ لضمان جاهزية الاتصال
         setTimeout(async () => {
             try {
                 console.log(`⏳ [جلسة ${sessionId}] طلب كود للرقم [ ${phone} ]...`);
@@ -562,7 +542,7 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
                     ).catch(() => {});
                 }
             } catch (e) { console.error(`❌ [جلسة ${sessionId}] فشل طلب الكود:`, e.message); }
-        }, 4000);
+        }, 6000); // ✅ 6 ثوانٍ بدلاً من 4
     }
 
     sock.ev.on("creds.update", saveCreds);
@@ -583,12 +563,17 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
         }
         if (connection === "open") {
             isConnecting.delete(sessionId);
-            // ✅ إضافة رقم البوت للقائمة النشطة (حماية كاملة)
-            if (sock.user?.id) activeBotNumbers.add(cleanNumber(sock.user.id));
-            console.log(`\n✅ [جلسة ${sessionId}] ${BOT_NAME} متصل! الرقم: ${cleanNumber(sock.user?.id)}\n`);
+            // ✅ تحديث بيانات الجلسة برقم البوت الفعلي بعد نجاح الاتصال
+            const actualNum = cleanNumber(sock.user?.id);
+            if (actualNum) {
+                const sess = activeSessions.get(sessionId);
+                if (sess) sess.phone = actualNum;
+                activeBotNumbers.add(actualNum);
+            }
+            console.log(`\n✅ [جلسة ${sessionId}] ${BOT_NAME} متصل! الرقم: ${actualNum}\n`);
             if (tgUserId) {
                 await tgBot.telegram.sendMessage(tgUserId,
-                    `✅ *Session #${sessionId} linked successfully!*\n📱 Phone: +${cleanNumber(sock.user?.id)}`,
+                    `✅ *Session #${sessionId} linked successfully!*\n📱 Phone: +${actualNum}`,
                     { parse_mode: "Markdown" }
                 ).catch(() => {});
             }
@@ -797,14 +782,13 @@ async function startSession(sessionId, phoneOverride = null, tgUserId = null) {
                         continue;
                     }
 
-                    // ================= ✅ .بحث / .سكان / .scan (مُصحح) ================= //
+                    // ================= ✅ .بحث / .سكان / .scan ================= //
                     if (cmd === "بحث" || cmd === "سكان" || cmd === "scan") {
                         if (!isGroup) continue;
                         if (!senderIsOwnerOrElite && !senderIsGroupAdmin && !senderIsGolden) continue;
                         const fresh = await getGroupMeta(sock, jid, true);
                         if (!fresh) continue;
 
-                        // ✅ استبعاد البوت فقط (تطابق كامل)
                         const members = fresh.participants.filter(p => !isBotParticipant(sock, p));
 
                         await sock.sendMessage(jid, {
